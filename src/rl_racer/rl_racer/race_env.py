@@ -7,16 +7,17 @@ Policy hasilnya lalu dipakai di Gazebo lewat driver_node.py.
 Yang disimulasikan:
   - mobil: model sepeda (bicycle model) + batas percepatan + batas grip ban
   - LiDAR: 36 sinar ke dinding trek dan obstacle
-  - obstacle: posisi acak tiap episode
-  - zona stunt (loop/ramp): mobil langsung dipindah ke ujung zona, karena di Gazebo
-    zona itu dikemudikan autopilot, bukan policy
+  - obstacle: ukuran, posisi, putaran acak tiap episode, kadang berpasangan (slalom)
+  - zona stunt: setir otomatis mengikuti jalur (seperti autopilot di Gazebo),
+    kecepatan tetap dari policy. Loop gagal kalau terlalu pelan, lompatan ramp gagal
+    kalau tidak melewati celah (rumus di stunts.py).
 """
 import math
 
 import gymnasium as gym
 import numpy as np
 
-from rl_racer import config
+from rl_racer import config, stunts
 from rl_racer.policy import action_to_command, make_observation
 from rl_racer.track import STUNTS, Track
 
@@ -30,7 +31,7 @@ class RaceEnv(gym.Env):
         self.obstacle_count = obstacle_count
         self.max_steps = max_steps
         self.lidar_noise = lidar_noise
-        n_obs = len(BEAMS) + 3
+        n_obs = len(BEAMS) + 3 + 4  # LiDAR + kecepatan + aksi sebelumnya + rambu stunt
         self.observation_space = gym.spaces.Box(-1.0, 1.0, (n_obs,), np.float32)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (2,), np.float32)
 
@@ -40,7 +41,7 @@ class RaceEnv(gym.Env):
         rng = self.np_random
         count = rng.integers(self.obstacle_count[0], self.obstacle_count[1], endpoint=True)
         self.obstacles = self.track.random_obstacles(rng, count)
-        self.segments = np.vstack([self.walls] + [box_edges(x, y, yaw) for x, y, yaw in self.obstacles])
+        self.segments = np.vstack([self.walls] + [box_edges(*o) for o in self.obstacles])
 
         while True:  # cari posisi awal acak yang tidak terlalu dekat obstacle
             s = rng.uniform(0, self.track.length)
@@ -50,8 +51,9 @@ class RaceEnv(gym.Env):
             self.x, self.y, self.yaw = x, y, yaw + rng.uniform(-0.2, 0.2)
             if self.lidar().min() > 2.0:
                 break
-        self.speed = rng.uniform(0.0, 5.0)
+        self.speed = rng.uniform(0.0, 8.0)
         self.index = self.track.nearest_index(self.x, self.y)
+        self.zone, self.zone_s = None, 0.0   # zona stunt yang sedang dilewati
         self.last_action = np.zeros(2, np.float32)
         self.steps = 0
         return self.observe(), {}
@@ -60,27 +62,22 @@ class RaceEnv(gym.Env):
         action = np.clip(action, -1, 1).astype(np.float32)
         steer, target_speed = action_to_command(action)
         dt = config.CONTROL_DT
-
-        # 1) gerakkan mobil
         self.speed += np.clip(target_speed - self.speed, -config.MAX_ACCEL * dt, config.MAX_ACCEL * dt)
-        curvature = math.tan(steer) / config.WHEELBASE_REAL
-        max_curvature = config.GRIP_ACCEL / max(self.speed, 0.1) ** 2  # ban selip kalau terlalu kencang
-        curvature = float(np.clip(curvature, -max_curvature, max_curvature))
-        self.yaw += self.speed * curvature * dt
-        self.x += self.speed * math.cos(self.yaw) * dt
-        self.y += self.speed * math.sin(self.yaw) * dt
 
-        # 2) masuk zona stunt? lompat ke ujung zona (di Gazebo bagian ini dipegang autopilot)
+        # 1) gerakkan mobil: di zona stunt ikut jalur, di luar zona pakai setir policy
+        event, failed = None, False
+        if self.zone:
+            event, failed = self.drive_stunt(dt)
+        else:
+            self.drive_normal(steer, dt)
         new_index = self.track.nearest_index(self.x, self.y, hint=self.index)
-        stunt = self.track.stunt_at(self.track.s[new_index])
-        if stunt:
-            self.teleport_through(stunt)
-            new_index = self.track.nearest_index(self.x, self.y)
+        if not self.zone and self.track.stunt_at(self.track.s[new_index]):
+            self.zone, self.zone_s = self.track.stunt_at(self.track.s[new_index]), float(self.track.s[new_index])
 
-        # 3) hitung reward
+        # 2) hitung reward: maju = untung, nabrak/gagal stunt = rugi besar
         progress = self.track.progress(self.index, new_index)
         self.index = new_index
-        crashed = self.crashed()
+        crashed = failed or (not self.zone and self.crashed())
         reward = 0.1 * progress - 0.05 * abs(action[0] - self.last_action[0])
         if crashed:
             reward -= 10.0
@@ -88,18 +85,47 @@ class RaceEnv(gym.Env):
         self.last_action = action
         self.steps += 1
         truncated = self.steps >= self.max_steps
-        return self.observe(), float(reward), crashed, truncated, {"progress": progress}
+        return self.observe(), float(reward), crashed, truncated, {"progress": progress, "event": event}
 
     # ---------------- bagian-bagian ----------------
     def observe(self):
         ranges = self.lidar() + self.np_random.normal(0, self.lidar_noise, len(BEAMS))
-        return make_observation(ranges, self.speed, self.last_action)
+        stunt = self.track.stunt_features(self.track.s[self.index])
+        return make_observation(ranges, self.speed, self.last_action, stunt)
 
-    def teleport_through(self, name):
-        stunt = STUNTS[name]
-        lateral = config.LOOP["lane_offset"] if name == "loop" else 0.0
-        self.x, self.y, self.yaw = self.track.point_at(stunt["s"] + stunt["end"] + 2.0, lateral)
-        self.speed = config.LOOP["exit_speed"] if name == "loop" else config.RAMP["speed"]
+    def drive_normal(self, steer, dt):
+        curvature = math.tan(steer) / config.WHEELBASE_REAL
+        max_curvature = config.GRIP_ACCEL / max(self.speed, 0.1) ** 2  # ban selip kalau terlalu kencang
+        curvature = float(np.clip(curvature, -max_curvature, max_curvature))
+        self.yaw += self.speed * curvature * dt
+        self.x += self.speed * math.cos(self.yaw) * dt
+        self.y += self.speed * math.sin(self.yaw) * dt
+
+    def drive_stunt(self, dt):
+        """Maju di jalur stunt. Kembalikan (kejadian, gagal?)."""
+        stunt = STUNTS[self.zone]
+        before, after = self.zone_s - stunt["s"], self.zone_s - stunt["s"] + self.speed * dt
+        event, failed = None, False
+        if self.zone == "loop" and before < 0 <= after:  # masuk loop
+            if stunts.loop_passes(self.speed):
+                self.speed *= config.LOOP["speed_kept"]
+                event = "loop berhasil"
+            else:
+                event, failed = "loop gagal (terlalu pelan)", True
+        takeoff = stunts.ramp_geometry()["takeoff"]
+        if self.zone == "ramp" and before < takeoff <= after:  # lepas dari ujung ramp
+            landing = stunts.ramp_landing(self.speed)
+            if landing is None:
+                event, failed = "lompat gagal (jatuh di celah)", True
+            else:
+                event, after = "lompat berhasil", landing
+
+        name = self.zone
+        self.zone_s = stunt["s"] + after
+        self.x, self.y, self.yaw = self.track.point_at(self.zone_s, stunts.lane_lateral(name, after))
+        if after > stunt["end"]:
+            self.zone = None  # keluar zona, setir kembali ke policy
+        return event, failed
 
     def nearby_segments(self, radius):
         mid = (self.segments[:, :2] + self.segments[:, 2:]) / 2
@@ -136,8 +162,8 @@ class RaceEnv(gym.Env):
         return False
 
 
-def box_edges(x, y, yaw, size=config.OBSTACLE_SIZE):
-    """4 sisi kubus obstacle sebagai garis [x0, y0, x1, y1]."""
+def box_edges(x, y, yaw, size):
+    """4 sisi obstacle (persegi, lebar `size`) sebagai garis [x0, y0, x1, y1]."""
     h = size / 2
     c, s = math.cos(yaw), math.sin(yaw)
     corners = [(x + c * dx - s * dy, y + s * dx + c * dy) for dx, dy in ((h, h), (-h, h), (-h, -h), (h, -h))]

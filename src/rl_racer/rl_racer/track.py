@@ -83,21 +83,53 @@ class Track:
                 return name
         return None
 
+    def stunt_features(self, s):
+        """"Rambu stunt" untuk policy: [jarak ke stunt, apakah loop, apakah ramp, sedang di zona].
+
+        Jarak dibagi STUNT_VIEW lalu dibatasi -1..1 (negatif = sudah lewat titik stunt).
+        """
+        s = s % self.length
+        zone = self.stunt_at(s)
+        if zone:
+            name, dist = zone, STUNTS[zone]["s"] - s
+        else:
+            name, dist = min(((n, (st["s"] - s) % self.length) for n, st in STUNTS.items()),
+                             key=lambda item: item[1])
+        return [float(np.clip(dist / config.STUNT_VIEW, -1, 1)),
+                float(name == "loop"), float(name == "ramp"), float(zone is not None)]
+
     # ---------- obstacle ----------
     def random_obstacles(self, rng, count):
-        """Pilih posisi obstacle acak di aspal, jauh dari garis start dan zona stunt.
+        """Obstacle acak: ukuran, posisi, putaran, dan kadang berpasangan (slalom).
 
-        Obstacle selalu menempel ke salah satu sisi, jadi sisi lainnya tetap bisa dilewati.
+        Aturan supaya selalu bisa dilewati: tiap obstacle menempel ke satu sisi, jadi
+        sisi lainnya tetap lega. Tidak ada obstacle dekat garis start dan zona stunt.
+        Hasil: daftar (x, y, yaw, ukuran).
         """
-        obstacles = []
-        while len(obstacles) < count:
+        def blocked(s):
+            near_start = s % self.length < 30 or s % self.length > self.length - 20
+            return near_start or any(self.stunt_at(s + d) for d in (-15, 0, 15))
+
+        def gap(a, b):  # jarak sepanjang trek, aman saat lewat garis start
+            d = abs(a - b) % self.length
+            return min(d, self.length - d)
+
+        placed = []  # (s, lateral, ukuran)
+        while len(placed) < count:
             s = rng.uniform(0, self.length)
-            near_start = s < 30 or s > self.length - 20
-            near_stunt = any(self.stunt_at(s + d) for d in (-15, 0, 15))
-            too_close = any(abs(s - other) < 25 for other, _ in obstacles)
-            if near_start or near_stunt or too_close:
+            side = rng.choice([-1, 1])
+            group = [(s, side)]
+            if rng.random() < config.SLALOM_CHANCE:  # obstacle kedua di sisi seberang
+                group.append((s + rng.uniform(8, 12), -side))
+            if any(blocked(g) for g, _ in group) or any(gap(g, p[0]) < 20 for g, _ in group for p in placed):
                 continue
-            half = self.width[self.index_at(s)] / 2
-            lateral = rng.uniform(1.0, half - 2.0) * rng.choice([-1, 1])
-            obstacles.append((s, lateral))
-        return [self.point_at(s, lat) for s, lat in obstacles]
+            for s_i, side_i in group:
+                size = rng.uniform(*config.OBSTACLE_SIZE)
+                half = self.width[self.index_at(s_i)] / 2
+                placed.append((s_i, side_i * rng.uniform(size / 2 + 0.3, half - size / 2 - 0.2), size))
+
+        obstacles = []
+        for s, lateral, size in placed[:count]:
+            x, y, yaw = self.point_at(s, lateral)
+            obstacles.append((x, y, yaw + rng.uniform(-0.4, 0.4), size))
+        return obstacles

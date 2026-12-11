@@ -16,13 +16,25 @@ from rl_racer import config
 POLICY_PATH = Path(__file__).with_name("policy.npz")
 
 
-def make_observation(ranges, speed, last_action):
-    """Input policy: 36 jarak LiDAR + kecepatan + aksi sebelumnya (39 angka, skala 0..1 / -1..1)."""
+def make_observation(ranges, speed, last_action, stunt):
+    """Input policy (43 angka, skala 0..1 / -1..1):
+
+    - 36 jarak LiDAR
+    - kecepatan
+    - aksi sebelumnya (setir, gas)
+    - 4 "rambu stunt" dari Track.stunt_features: jarak, loop?, ramp?, di zona?
+
+    Di zona stunt LiDAR "ditutup" (semua dianggap kosong), karena lantai loop/ramp
+    terbaca seperti tembok. Di sana policy cukup mengatur kecepatan dari rambu stunt.
+    """
+    if stunt[3]:
+        ranges = np.full(len(config.BEAM_ANGLES), config.LIDAR_MAX_RANGE)
     ranges = np.clip(np.nan_to_num(ranges, nan=config.LIDAR_MAX_RANGE, posinf=config.LIDAR_MAX_RANGE),
                      0.0, config.LIDAR_MAX_RANGE)
     return np.concatenate([ranges / config.LIDAR_MAX_RANGE,
                            [speed / config.MAX_SPEED],
-                           last_action]).astype(np.float32)
+                           last_action,
+                           stunt]).astype(np.float32)
 
 
 def action_to_command(action):
@@ -33,7 +45,7 @@ def action_to_command(action):
 
 
 class Policy:
-    """Jaringan saraf kecil: 39 -> 64 -> 64 -> 2, aktivasi tanh (sama seperti PPO di training)."""
+    """Jaringan saraf kecil: 43 -> 64 -> 64 -> 2, aktivasi tanh (sama seperti PPO di training)."""
 
     def __init__(self, path=POLICY_PATH):
         weights = np.load(path)

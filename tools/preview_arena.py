@@ -147,7 +147,7 @@ def main():
         ("Start / finish", (sx, sy), car_shapes(sx, sy, syaw), (15, math.degrees(syaw) + 200)),
         (f"Vertical loop R={config.LOOP['radius']:.0f} m + tribun", track.point_at(config.LOOP["s"])[:2],
          car_shapes(lx, ly, lyaw), (18, -70)),
-        (f"Ramp {config.RAMP['angle_deg']:.0f} derajat", track.point_at(config.RAMP["s"] + 2)[:2],
+        (f"Ramp lompat celah {config.RAMP['gap']:.0f} m", track.point_at(config.RAMP["s"] + 10)[:2],
          car_shapes(rx, ry, ryaw), (20, -55)),
     ]
     for k, (title, center, car, view) in enumerate(panels):

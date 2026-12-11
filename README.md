@@ -1,6 +1,6 @@
 # ITS RL Racer
 
-Mobil balap otonom ala Trackmania di **Sirkuit ITS**. Mobil disetir oleh **reinforcement learning (PPO)** dari data LiDAR, menghindari obstacle acak, dan melewati **vertical loop 360°** serta **ramp lompat**.
+Mobil balap otonom ala Trackmania di **Sirkuit ITS**. Mobil disetir oleh **reinforcement learning (PPO)** dari data LiDAR, menghindari obstacle procedural, mengatur kecepatan di tikungan, dan sendiri menentukan kecepatan untuk melewati **vertical loop 360°** serta **ramp lompat celah**.
 
 ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 
@@ -9,28 +9,35 @@ ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 ```
               TRAINING (laptop / Colab)                         DEMO (Gazebo)
   race_env.py  simulator 2D cepat               driver_node.py
-     │  mobil + LiDAR 36 sinar + obstacle acak        │  /scan ──► policy.npz ──► /cmd_vel
-     ▼                                                │  /race/pose ─► di zona stunt: stunt_pilot.py
+     │  mobil + LiDAR 36 sinar + obstacle acak        │  /scan + rambu stunt ──► policy.npz ──► /cmd_vel
+     │  + fisika loop & lompatan (stunts.py)          │  /race/pose ─► setir di zona stunt: stunts.py
+     ▼                                                │
   train.py  PPO  ──► policy.npz ─────────────────────►│
 ```
 
-- **Policy RL**: input berupa 36 jarak LiDAR, kecepatan, dan aksi sebelumnya. Output berupa sudut setir dan kecepatan. Reward dihitung dari jarak maju di trek, dengan penalti kalau nabrak dan kalau setirnya patah-patah.
+- **Policy RL**: input berupa 36 jarak LiDAR, kecepatan, aksi sebelumnya, dan 4 angka "rambu stunt" (jarak ke stunt berikutnya, jenisnya loop atau ramp, dan apakah sedang di zona stunt). Output berupa sudut setir dan kecepatan. Reward dihitung dari jarak maju di trek, dengan penalti kalau nabrak, gagal stunt, atau setirnya patah-patah.
+- **Yang dipelajari sendiri oleh RL** (tidak diprogram):
+  - menghindari obstacle procedural: tiap episode ukuran (0,8–1,6 m), posisi, dan putarannya diacak, 30% muncul berpasangan (slalom)
+  - mengerem sebelum tikungan tajam, karena kalau terlalu kencang ban selip dan mobil nabrak
+  - kecepatan masuk **loop** (minimal sekitar 12,5 m/s, kalau kurang mobil jatuh di puncak) dan **lompatan** (minimal sekitar 11,2 m/s, kalau kurang mobil jatuh ke celah)
 - **Kenapa training di simulator 2D?** Gazebo berjalan real-time, sedangkan simulator 2D bisa sekitar 2000 langkah per detik. Jadi training cukup 30–60 menit, bahkan di Colab.
-- **Zona stunt (loop & ramp)** bekerja seperti *turbo pad* di Trackmania. Di zona ini mobil dikemudikan autopilot dari pose simulator, dengan kecepatan dipaksa tinggi. Alasannya, LiDAR 2D di dalam loop melihat lantai loop sebagai tembok. Di simulator 2D, mobil langsung dipindah ke ujung zona, jadi policy belajar menyetir lagi tepat dari titik autopilot berhenti.
+- **Zona stunt (loop & ramp)**: di sini **setir** dipegang autopilot (pakai pose simulator), sedangkan **gas** tetap dipegang RL. LiDAR "ditutup" di zona ini, karena lantai loop dan ramp terbaca seperti tembok. Policy mengatur kecepatan dari rambu stunt. Selama mobil berputar di dalam loop, gas ditahan di kecepatan saat masuk.
 
 ## Struktur
 
 | File | Isi |
 |---|---|
-| `src/rl_racer/rl_racer/config.py` | **Semua angka penting**: ukuran mobil, LiDAR, posisi loop/ramp, kecepatan boost |
+| `src/rl_racer/rl_racer/config.py` | **Semua angka penting**: ukuran mobil, LiDAR, posisi dan ukuran loop/ramp, batas kecepatan stunt |
 | `src/rl_racer/rl_racer/track.py` | Data Sirkuit ITS (garis tengah, tepi, zona stunt, obstacle acak) |
 | `src/rl_racer/rl_racer/race_env.py` | Simulator 2D untuk training (Gymnasium) |
 | `src/rl_racer/rl_racer/policy.py` | Input/output policy dan jaringan saraf versi numpy |
-| `src/rl_racer/rl_racer/stunt_pilot.py` | Autopilot vertical loop & ramp |
-| `src/rl_racer/rl_racer/driver_node.py` | Node ROS 2: memilih RL atau autopilot, lalu publish `/cmd_vel` |
+| `src/rl_racer/rl_racer/stunts.py` | Semua tentang stunt: geometri, rumus berhasil/gagal, autopilot setir |
+| `src/rl_racer/rl_racer/driver_node.py` | Node ROS 2 (satu per agent): policy RL + setir autopilot di zona stunt, lalu publish `cmd_vel` |
+| `src/rl_racer/rl_racer/scoreboard_node.py` | Papan skor balapan: klasemen lap dan urutan finis |
+| `src/rl_racer/policies/` | Policy tiap agent untuk balapan (`<nama>.npz`) |
 | `src/rl_racer/rl_racer/world_builder.py` | Membuat world Gazebo: dinding, loop, ramp, obstacle |
 | `src/rl_racer/launch/race.launch.py` | Bring-up dengan satu perintah |
-| `training/train.py` | Training PPO + export `policy.npz` |
+| `training/train.py` | Training PPO otomatis sampai target, uji per ronde, simpan semua output |
 | `training/colab.ipynb` | Training di Google Colab |
 | `tools/preview_arena.py` | Gambar arena tanpa Gazebo, hasilnya `docs/arena_preview.png` |
 | `tools/import_kenney.py` | Konversi model Kenney Racing Kit ke Gazebo (Y-up ke Z-up, skala, titik asal) |
@@ -40,16 +47,21 @@ ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 
 ## 1. Training
 
-**Di laptop**
+**Di Google Colab (disarankan)**: buka `training/colab.ipynb`, isi `NAMA_AGENT` dan `SEED` (tiap orang beda), lalu **Runtime → Run all**.
+- Training berhenti sendiri kalau 20/20 episode uji selamat dan semua loop serta lompatan berhasil (batas 20 juta langkah).
+- Semua hasil disimpan di Google Drive `MyDrive/its-rl-racer/<NAMA_AGENT>/`. Kalau Colab putus, cukup **Run all** lagi: training lanjut dari ronde terakhir.
+- Sel terakhir mendownload `hasil_<NAMA_AGENT>.zip`, berisi `policy.npz` (agent terbaik), model PPO, grafik `learning_curve.png`, dan laporan uji.
+
+**Di laptop** (Linux lebih cepat; di Windows simulator jalan di satu proses)
 
 ```bash
 pip install "stable-baselines3>=2.3" "gymnasium>=1.0" pytest
-python -m pytest -q src/rl_racer/test         # cek cepat
-python training/train.py --steps 2000000      # hasil: src/rl_racer/rl_racer/policy.npz
-python training/train.py --eval               # uji policy di simulator 2D
+python -m pytest -q src/rl_racer/test             # cek cepat
+python training/train.py --seed 1                 # output: training/output/
+python training/train.py --eval                   # uji policy.npz di package
 ```
 
-**Di Google Colab**: buka `training/colab.ipynb`, upload `its-rl-racer.zip`, lalu jalankan semua sel. Hasil `policy.npz` ditaruh di `src/rl_racer/rl_racer/`.
+Policy terbaik otomatis disalin ke `src/rl_racer/rl_racer/policy.npz`.
 
 ## 2. Jalankan di Gazebo (Ubuntu 24.04 / WSL2)
 
@@ -61,7 +73,24 @@ source install/setup.bash
 ros2 launch rl_racer race.launch.py obstacles:=10 seed:=42
 ```
 
-Argumen launch: `obstacles` (jumlah obstacle), `seed` (posisi obstacle), `gui:=false` (tanpa jendela).
+Argumen launch: `agents` (nama agent, dipisah koma), `laps` (jumlah lap, 0 = tanpa batas), `obstacles` (jumlah obstacle), `seed` (posisi obstacle), `gui:=false` (tanpa jendela).
+
+## 3. Balapan antar agent (mode ghost)
+
+Tiap anggota kelompok melatih agent sendiri di Colab dengan `SEED` berbeda, lalu agent-agent itu dibalapkan di Gazebo.
+
+1. Ambil `policy.npz` dari `hasil_<nama>.zip` masing-masing, ganti namanya jadi `src/rl_racer/policies/<nama>.npz`.
+2. Build dan jalankan (maksimal 4 agent):
+
+```bash
+colcon build --symlink-install && source install/setup.bash
+ros2 launch rl_racer race.launch.py agents:=umar,budi,sari,dika laps:=3
+```
+
+- Tiap agent dapat mobil dengan warna sendiri (hijau, merah, oranye, putih). Semua mobil start sejajar.
+- Mobil **saling tembus**, seperti ghost di Trackmania. Tiap mobil punya `collide_bitmask` berbeda, jadi tetap menabrak dinding dan obstacle tapi tidak menabrak mobil lain. LiDAR (0,81 m) juga tidak melihat mobil lain (tinggi 0,67 m). Karena itu agent hasil training sendirian tetap berlaku tanpa training ulang.
+- Node `scoreboard` mencetak klasemen di terminal tiap ada lap selesai, termasuk urutan finis.
+- Topic per agent: `/<nama>/scan`, `/<nama>/race/pose`, `/<nama>/cmd_vel`. Lap selesai diumumkan di `/race/laps`.
 
 ## Aset 3D
 
@@ -84,15 +113,21 @@ Lalu taruh di `decorations()` dalam `world_builder.py`.
 
 Semua di `config.py`. Yang paling mungkin perlu disetel setelah dicoba di Gazebo:
 
-- `LOOP["boost_speed"]`: kalau mobil jatuh di puncak loop, naikkan. Minimal √(5·g·R) ≈ 12,1 m/s untuk R = 3 m.
-- `RAMP["speed"]`: jauh-dekatnya lompatan.
+- `LOOP["min_speed"]`: kecepatan masuk loop minimal yang **dianggap berhasil di simulator 2D**. Teorinya √(5·g·R) ≈ 12,1 m/s untuk R = 3 m. Ukur angka sebenarnya di Gazebo, misalnya dengan memaksa kecepatan masuk tertentu lalu melihat apakah mobil jatuh. Masukkan hasilnya ke sini, lalu training ulang.
+- `RAMP["gap"]`, `RAMP["angle_deg"]`: lebar celah dan sudut ramp. Rumus lompatan ada di `stunts.ramp_landing`. Kecepatan minimumnya bisa dicek dengan `stunts.ramp_min_speed()`.
 - `GRIP_ACCEL`: batas grip ban di simulator 2D. Kalau di Gazebo mobil sering selip di tikungan, turunkan lalu training ulang.
+- `OBSTACLE_SIZE`, `SLALOM_CHANCE`: tingkat kesulitan obstacle.
+
+**Penting:** setiap kali angka fisika (min_speed, gap, grip) atau isi observasi berubah, policy harus di-training ulang.
 
 ## Status
 
 - [x] Simulator 2D, training PPO, export policy
 - [x] World builder (dinding, loop, ramp, obstacle), launch, node driver; `colcon build` lolos
-- [x] Aset 3D Kenney (mobil, tribun, gerbang start, dekorasi)
-- [ ] Uji di Gazebo: dinamika loop & ramp, kalibrasi kecepatan boost, tampilan mesh
+- [x] Aset 3D Kenney (mobil 4 warna, tribun, gerbang start, dekorasi)
+- [x] RL mengatur kecepatan di loop & lompatan, obstacle procedural, training otomatis sampai target
+- [x] Balapan ghost 1-4 agent + papan skor (launch diuji tanpa Gazebo)
+- [ ] Training penuh di Colab (tiap anggota satu agent)
+- [ ] Uji di Gazebo: dinamika loop & ramp, kalibrasi `LOOP["min_speed"]`, bitmask ghost, tampilan mesh
 
 Fisika mobil diadaptasi dari contoh `vehicle_blue` Gazebo Sim (Apache-2.0, lisensi ada di `models/race_car`). Mesh 3D dari Kenney (CC0). Data trek dari rekonstruksi Sirkuit ITS v1.

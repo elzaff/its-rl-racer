@@ -6,12 +6,14 @@ Biasanya dipanggil otomatis oleh launch file.
 Semua benda dibuat dari balok (box) supaya mudah dipahami dan tabrakannya stabil.
 """
 import argparse
+import xml.etree.ElementTree as ET
+from pathlib import Path
 import math
 
 import numpy as np
 
 from rl_racer import config
-from rl_racer.stunt_pilot import loop_lateral
+from rl_racer.stunts import loop_lateral, ramp_geometry
 from rl_racer.track import Track
 
 WORLD_NAME = "its_race"
@@ -84,24 +86,38 @@ def vertical_loop(track):
     return static_model("vertical_loop", (x, y, 0, 0, 0, yaw), parts)
 
 
+def slab(name, x0, z0, length, angle, width, color, thick=0.3):
+    """Balok miring: permukaan atasnya mulai di (x0, z0) lalu naik/turun dengan `angle`."""
+    cx = x0 + length / 2 * math.cos(angle) + thick / 2 * math.sin(angle)
+    cz = z0 + length / 2 * math.sin(angle) - thick / 2 * math.cos(angle)
+    return box(name, (cx, 0, cz, 0, -angle, 0), (length, width, thick), color)
+
+
 def ramp(track):
-    """Ramp lompat: satu balok miring, ujung bawahnya rata dengan tanah."""
-    r = config.RAMP
-    angle, thick = math.radians(r["angle_deg"]), 0.3
-    # pusat balok supaya permukaan atasnya mulai tepat di (0, 0)
-    cx = r["length"] / 2 * math.cos(angle) + thick / 2 * math.sin(angle)
-    cz = r["length"] / 2 * math.sin(angle) - thick / 2 * math.cos(angle)
-    part = box("kicker", (cx, 0, cz, 0, -angle, 0), (r["length"], r["width"], thick), ORANGE)
+    """Ramp lompat celah: [ramp naik] --celah-- [dek pendaratan][ramp turun].
+
+    Kalau terlalu pelan, mobil menabrak sisi depan dek (gagal).
+    """
+    r, geo = config.RAMP, ramp_geometry()
+    width, h = r["width"], geo["height"]
+    deck_mid = (geo["deck_start"] + geo["deck_end"]) / 2
+    parts = [
+        slab("kicker", 0, 0, r["length"], geo["angle"], width, ORANGE),
+        box("gap_mark", ((geo["takeoff"] + geo["deck_start"]) / 2, 0, 0.01, 0, 0, 0),
+            (r["gap"], width, 0.02), "0.05 0.05 0.05"),            # tanda celah (hitam)
+        box("deck", (deck_mid, 0, h / 2, 0, 0, 0), (r["deck"], width, h), BLUE),
+        slab("down", geo["deck_end"], h, r["length"], -geo["angle"], width, ORANGE),
+    ]
     x, y, yaw = track.point_at(r["s"])
-    return static_model("ramp", (x, y, 0, 0, 0, yaw), [part])
+    return static_model("ramp", (x, y, 0, 0, 0, yaw), parts)
 
 
 def obstacles(track, count, seed):
     rng = np.random.default_rng(seed)
-    size = config.OBSTACLE_SIZE
+    height = config.OBSTACLE_HEIGHT
     return [static_model(f"obstacle{i}", (x, y, 0, 0, 0, yaw),
-                         [box("body", (0, 0, size / 2, 0, 0, 0), (size, size, size), RED)])
-            for i, (x, y, yaw) in enumerate(track.random_obstacles(rng, count))]
+                         [box("body", (0, 0, height / 2, 0, 0, 0), (size, size, height), RED)])
+            for i, (x, y, yaw, size) in enumerate(track.random_obstacles(rng, count))]
 
 
 def mesh(name, x, y, yaw, model):
@@ -170,9 +186,43 @@ def road_and_ground():
 </visual></link></model>"""
 
 
-def build_world(obstacle_count=10, seed=42):
+CAR_SDF = Path(__file__).resolve().parents[1] / "models" / "race_car" / "model.sdf"
+CAR_COLORS = ["Green", "Red", "Orange", "White"]  # mesh Kenney raceCar<warna>.obj
+CAR_SPACING = 1.6  # jarak samping antar mobil di garis start (m)
+
+
+def cars(track, agents, car_sdf=CAR_SDF):
+    """Satu mobil per agent, mode GHOST ala Trackmania.
+
+    Tiap mobil: nama = nama agent, LiDAR di topic /<nama>/scan, warna sendiri.
+    collide_bitmask beda per mobil -> mobil saling tembus, tapi tetap menabrak
+    tanah, dinding, dan obstacle (bitmask default mereka 0xffff).
+    """
+    if not 1 <= len(agents) <= len(CAR_COLORS):
+        raise ValueError(f"jumlah agent harus 1-{len(CAR_COLORS)}, dapat {len(agents)}")
+    out = []
+    for i, name in enumerate(agents):
+        model = ET.parse(car_sdf).getroot().find("model")
+        model.set("name", name)
+        model.find(".//sensor/topic").text = f"/{name}/scan"
+        mesh_uri = model.find(".//visual//mesh/uri")
+        mesh_uri.text = mesh_uri.text.replace("raceCarGreen", f"raceCar{CAR_COLORS[i]}")
+        for collision in model.iter("collision"):
+            surface = collision.find("surface")
+            if surface is None:
+                surface = ET.SubElement(collision, "surface")
+            ET.SubElement(ET.SubElement(surface, "contact"), "collide_bitmask").text = f"{1 << i:#x}"
+        lateral = (i - (len(agents) - 1) / 2) * CAR_SPACING
+        x, y, yaw = track.point_at(config.SPAWN_S, lateral)
+        pose = ET.Element("pose")
+        pose.text = f"{x:.3f} {y:.3f} 0.4 0 0 {yaw:.4f}"
+        model.insert(0, pose)
+        out.append(ET.tostring(model, encoding="unicode"))
+    return out
+
+
+def build_world(obstacle_count=10, seed=42, agents=("rl",), car_sdf=CAR_SDF):
     track = Track()
-    x, y, yaw = track.point_at(config.SPAWN_S)
     parts = [
         road_and_ground(),
         track_walls(track),
@@ -180,8 +230,7 @@ def build_world(obstacle_count=10, seed=42):
         ramp(track),
         *obstacles(track, obstacle_count, seed),
         *decorations(track),
-        f'<include><uri>model://race_car</uri><name>race_car</name>'
-        f'<pose>{x:.3f} {y:.3f} 0.4 0 0 {yaw:.4f}</pose></include>',
+        *cars(track, list(agents), car_sdf),
     ]
     return f"""<?xml version="1.0"?>
 <sdf version="1.9"><world name="{WORLD_NAME}">
@@ -203,9 +252,10 @@ def main():
     parser.add_argument("output")
     parser.add_argument("--obstacles", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--agents", default="rl", help="nama agent dipisah koma, maks 4")
     args = parser.parse_args()
     with open(args.output, "w") as f:
-        f.write(build_world(args.obstacles, args.seed))
+        f.write(build_world(args.obstacles, args.seed, args.agents.split(",")))
 
 
 if __name__ == "__main__":
