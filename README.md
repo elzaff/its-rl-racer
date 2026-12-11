@@ -38,6 +38,8 @@ ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 | `src/rl_racer/rl_racer/world_builder.py` | Membuat world Gazebo: dinding, loop, ramp, obstacle |
 | `src/rl_racer/launch/race.launch.py` | Bring-up dengan satu perintah |
 | `training/train.py` | Training PPO otomatis sampai target, uji per ronde, simpan semua output |
+| `src/rl_racer/rl_racer/gpu_env.py` | Simulator 2D versi GPU (PyTorch): isi sama dengan `race_env.py`, ribuan mobil sekaligus |
+| `training/train_gpu.py` | Training PPO di GPU (PPO ditulis sendiri), uji tiap ronde di simulator CPU |
 | `training/colab.ipynb` | Training di Google Colab |
 | `tools/preview_arena.py` | Gambar arena tanpa Gazebo, hasilnya `docs/arena_preview.png` |
 | `tools/import_kenney.py` | Konversi model Kenney Racing Kit ke Gazebo (Y-up ke Z-up, skala, titik asal) |
@@ -51,6 +53,14 @@ ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 - Training berhenti sendiri kalau 20/20 episode uji selamat dan semua loop serta lompatan berhasil (batas 20 juta langkah).
 - Semua hasil disimpan di Google Drive `MyDrive/its-rl-racer/<NAMA_AGENT>/`. Kalau Colab putus, cukup **Run all** lagi: training lanjut dari ronde terakhir.
 - Sel terakhir mendownload `hasil_<NAMA_AGENT>.zip`, berisi `policy.npz` (agent terbaik), model PPO, grafik `learning_curve.png`, dan laporan uji.
+
+**Di Kaggle (lebih cepat, bisa ditinggal)**: pakai `training/kaggle.ipynb`. Kaggle memberi 4 core CPU (2× Colab gratis), dan notebook jalan di background sampai 12 jam lewat *Save & Run All*, jadi browser boleh ditutup. Langkah lengkapnya ada di sel pertama notebook. Syaratnya: akun terverifikasi nomor HP, zip di-upload sebagai Dataset, dan Internet dinyalakan.
+
+**Training GPU (paling cepat)**: kalau notebook dijalankan dengan GPU (Kaggle: GPU T4/P100, Colab: T4/A100), notebook otomatis memakai `training/train_gpu.py`. Simulator `gpu_env.py` menjalankan ribuan mobil sekaligus dengan PyTorch, sekitar 80 ribu langkah per detik di RTX 3050 laptop, sedangkan `race_env.py` di CPU sekitar 1 ribu. Isinya sama dengan simulator CPU, dan `test_gpu_env.py` membuktikannya: 3000 keadaan termasuk loop/lompatan berhasil dan gagal, dengan observasi, reward, tabrakan, dan kejadian stunt yang sama. Policy hasil training GPU tetap diuji di simulator CPU setiap ronde.
+
+```bash
+python training/train_gpu.py --seed 1     # output: training/output_gpu/
+```
 
 **Di laptop** (Linux lebih cepat; di Windows simulator jalan di satu proses)
 

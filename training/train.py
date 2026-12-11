@@ -119,6 +119,7 @@ def main():
     parser.add_argument("--max-steps", type=int, default=20_000_000, help="batas total langkah training")
     parser.add_argument("--round", type=int, default=1_000_000, help="langkah per ronde sebelum diuji")
     parser.add_argument("--envs", type=int, default=4, help="jumlah simulator paralel (~jumlah core CPU)")
+    parser.add_argument("--hours", type=float, default=0, help="berhenti setelah N jam (0 = tanpa batas)")
     parser.add_argument("--seed", type=int, default=0, help="seed acak; beda orang = beda seed = beda agent")
     parser.add_argument("--fresh", action="store_true", help="mulai dari nol, abaikan model lama")
     parser.add_argument("--eval", action="store_true", help="hanya uji policy.npz di package")
@@ -146,6 +147,7 @@ def main():
                     n_steps=1024, batch_size=256, learning_rate=3e-4, gamma=0.99)
 
     best = max(history, key=score) if history else None
+    t0 = time.time()
     while model.num_timesteps < args.max_steps:
         start = time.time()
         model.learn(args.round, reset_num_timesteps=False)
@@ -172,6 +174,9 @@ def main():
 
         if report["perfect"]:
             print("TARGET TERCAPAI: semua episode selamat dan semua stunt berhasil.")
+            break
+        if args.hours and time.time() - t0 > args.hours * 3600:
+            print(f"Batas waktu {args.hours} jam tercapai, berhenti (jalankan lagi untuk melanjutkan).")
             break
     print(f"Selesai. Policy terbaik: {describe(best)}")
     print(f"Semua output ada di: {out}")
