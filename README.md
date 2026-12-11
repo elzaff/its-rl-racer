@@ -50,8 +50,9 @@ ROS 2 Jazzy · Gazebo Harmonic · Python 3 · Stable-Baselines3
 ## 1. Training
 
 **Di Google Colab (disarankan)**: buka `training/colab.ipynb`, isi `NAMA_AGENT` dan `SEED` (tiap orang beda), lalu **Runtime → Run all**.
-- Training berhenti sendiri kalau 20/20 episode uji selamat dan semua loop serta lompatan berhasil (batas 20 juta langkah).
-- Semua hasil disimpan di Google Drive `MyDrive/its-rl-racer/<NAMA_AGENT>/`. Kalau Colab putus, cukup **Run all** lagi: training lanjut dari ronde terakhir.
+- Training diuji tiap ronde di 20 episode. Sebuah episode **lengkap** kalau mobil menyelesaikan minimal 1 lap tanpa nabrak, berhasil melewati loop *dan* lompatan, dan tidak pernah gagal stunt. Training berhenti sendiri kalau 20/20 lengkap. Policy terbaik dipilih dari jumlah episode lengkap, lalu diuji lagi di 20 seed lain (uji akhir) yang tidak dipakai untuk memilih.
+- Semua hasil disimpan di Google Drive `MyDrive/its-rl-racer/<NAMA_AGENT>/`, dengan checkpoint berkala. Kalau Colab putus, cukup **Run all** lagi: training lanjut dari checkpoint terakhir. Melanjutkan hanya diizinkan kalau `SEED` dan `config.py` sama (dicek lewat `run_info.json`); kalau beda, pakai `NAMA_AGENT` baru.
+- Perintah yang gagal (tes/training) menghentikan notebook, jadi hasil lama tidak ikut terkirim. Versi library dikunci, dan versi kode (`VERSION.txt` di zip) dicetak di awal.
 - Sel terakhir mendownload `hasil_<NAMA_AGENT>.zip`, berisi `policy.npz` (agent terbaik), model PPO, grafik `learning_curve.png`, dan laporan uji.
 
 **Di Kaggle (lebih cepat, bisa ditinggal)**: pakai `training/kaggle.ipynb`. Kaggle memberi 4 core CPU (2× Colab gratis), dan notebook jalan di background sampai 12 jam lewat *Save & Run All*, jadi browser boleh ditutup. Langkah lengkapnya ada di sel pertama notebook. Syaratnya: akun terverifikasi nomor HP, zip di-upload sebagai Dataset, dan Internet dinyalakan.
@@ -71,7 +72,9 @@ python training/train.py --seed 1                 # output: training/output/
 python training/train.py --eval                   # uji policy.npz di package
 ```
 
-Policy terbaik otomatis disalin ke `src/rl_racer/rl_racer/policy.npz`.
+Policy terbaik otomatis disalin ke `src/rl_racer/rl_racer/policy.npz`. Repo sengaja **tidak** berisi policy (policy lama tidak cocok dengan 43 input sekarang dan sudah dihapus); kalau file belum ada atau ukurannya tidak cocok, driver berhenti dengan pesan yang jelas.
+
+Zip untuk teman dibuat dengan `python tools/make_zip.py` (hasil: `../its-rl-racer.zip`, berisi `VERSION.txt`).
 
 ## 2. Jalankan di Gazebo (Ubuntu 24.04 / WSL2)
 
@@ -83,7 +86,24 @@ source install/setup.bash
 ros2 launch rl_racer race.launch.py obstacles:=10 seed:=42
 ```
 
-Argumen launch: `agents` (nama agent, dipisah koma), `laps` (jumlah lap, 0 = tanpa batas), `obstacles` (jumlah obstacle), `seed` (posisi obstacle), `gui:=false` (tanpa jendela).
+Argumen launch: `agents` (nama agent, dipisah koma), `laps` (jumlah lap, 0 = tanpa batas), `start_delay` (detik simulasi saat semua mobil mulai serentak, default 5), `obstacles` (jumlah obstacle), `seed` (posisi obstacle), `gui:=false` (tanpa jendela), `test_speed` (mode kalibrasi, lihat di bawah).
+
+Driver berhenti otomatis kalau data LiDAR **atau** pose tidak datang lebih dari 0,5 detik.
+
+### Kalibrasi stunt (lakukan SEBELUM training panjang)
+
+Simulator 2D hanya memakai rumus sederhana untuk loop dan lompatan. Ukur batas sebenarnya di Gazebo:
+
+```bash
+ros2 launch rl_racer race.launch.py obstacles:=0 test_speed:=12
+ros2 launch rl_racer race.launch.py obstacles:=0 test_speed:=13   # ulangi dengan beberapa kecepatan
+```
+
+Mobil ikut garis tengah tanpa policy, ngebut ke kecepatan `test_speed` sebelum loop dan ramp, lalu log menulis misalnya `[KALIBRASI] loop: kecepatan 12.9 m/s -> BERHASIL`. Kecepatan terendah yang berhasil:
+- untuk loop -> isi `LOOP["min_speed"]` (tambah sedikit cadangan, misal +0,5 m/s)
+- untuk ramp -> sesuaikan `RAMP["margin"]` sampai `stunts.ramp_min_speed()` sama dengan hasil Gazebo
+
+Setelah angka berubah, buat zip baru dan training ulang (`NAMA_AGENT` baru).
 
 ## 3. Balapan antar agent (mode ghost)
 
@@ -124,7 +144,7 @@ Lalu taruh di `decorations()` dalam `world_builder.py`.
 Semua di `config.py`. Yang paling mungkin perlu disetel setelah dicoba di Gazebo:
 
 - `LOOP["min_speed"]`: kecepatan masuk loop minimal yang **dianggap berhasil di simulator 2D**. Teorinya √(5·g·R) ≈ 12,1 m/s untuk R = 3 m. Ukur angka sebenarnya di Gazebo, misalnya dengan memaksa kecepatan masuk tertentu lalu melihat apakah mobil jatuh. Masukkan hasilnya ke sini, lalu training ulang.
-- `RAMP["gap"]`, `RAMP["angle_deg"]`: lebar celah dan sudut ramp. Rumus lompatan ada di `stunts.ramp_landing`. Kecepatan minimumnya bisa dicek dengan `stunts.ramp_min_speed()`.
+- `RAMP["gap"]`, `RAMP["angle_deg"]`, `RAMP["margin"]`: lebar celah, sudut ramp, dan cadangan jarak mendarat. Rumus lompatan ada di `stunts.ramp_landing`. Kecepatan minimumnya bisa dicek dengan `stunts.ramp_min_speed()`.
 - `GRIP_ACCEL`: batas grip ban di simulator 2D. Kalau di Gazebo mobil sering selip di tikungan, turunkan lalu training ulang.
 - `OBSTACLE_SIZE`, `SLALOM_CHANCE`: tingkat kesulitan obstacle.
 
@@ -138,6 +158,7 @@ Semua di `config.py`. Yang paling mungkin perlu disetel setelah dicoba di Gazebo
 - [x] RL mengatur kecepatan di loop & lompatan, obstacle procedural, training otomatis sampai target
 - [x] Balapan ghost 1-4 agent + papan skor (launch diuji tanpa Gazebo)
 - [ ] Training penuh di Colab (tiap anggota satu agent)
-- [ ] Uji di Gazebo: dinamika loop & ramp, kalibrasi `LOOP["min_speed"]`, bitmask ghost, tampilan mesh
+- [x] Perbaikan dari review pra-training (evaluasi lap/stunt, simpan aman, checkpoint, seed, notebook gagal-berhenti, sensor basi, start serentak, mode kalibrasi)
+- [ ] Uji di Gazebo: dinamika loop & ramp, kalibrasi `LOOP["min_speed"]` & `RAMP["margin"]`, bitmask ghost, tampilan mesh
 
 Fisika mobil diadaptasi dari contoh `vehicle_blue` Gazebo Sim (Apache-2.0, lisensi ada di `models/race_car`). Mesh 3D dari Kenney (CC0). Data trek dari rekonstruksi Sirkuit ITS v1.

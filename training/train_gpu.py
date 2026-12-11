@@ -6,16 +6,16 @@ Contoh:
 
 Cara kerjanya sama dengan train.py: training per RONDE, setelah tiap ronde policy diuji
 20 episode di simulator ACUAN CPU (race_env.py, bukan simulator GPU), policy terbaik disimpan,
-berhenti kalau 20/20 selamat & semua stunt berhasil. Dijalankan ulang = lanjut.
+berhenti kalau 20/20 episode lengkap. Dijalankan ulang = lanjut (seed & config harus sama).
 
-Output sama dengan train.py (policy.npz, eval_history.json, learning_curve.png, ...),
-ditambah ppo_gpu.pt (checkpoint untuk melanjutkan) dan best_model.pt.
+Output sama dengan train.py (policy.npz, eval_history.json, learning_curve.png, run_info.json, ...),
+ditambah ppo_gpu.pt (checkpoint untuk melanjutkan, disimpan tiap 2 juta langkah) dan best_model.pt.
 
 PPO di sini ditulis sendiri (~100 baris) karena Stable-Baselines3 tidak dirancang untuk
 simulator yang hidup di GPU. Jaringan dan hasilnya sama bentuknya dengan train.py.
 """
 import argparse
-import json
+import os
 import shutil
 import sys
 import time
@@ -26,11 +26,11 @@ import numpy as np
 import torch
 from torch import nn
 
-from train import ROOT, describe, evaluate, plot_history, score  # fungsi uji dari train.py
+from train import (ROOT, SEED_SPACING, describe, evaluate, final_evaluation,  # fungsi uji & simpan
+                   prepare_output, record_round)
 
 sys.path.insert(0, str(ROOT / "src" / "rl_racer"))
 from rl_racer.gpu_env import EVENT_NAMES, GpuRaceEnv  # noqa: E402
-from rl_racer.policy import POLICY_PATH  # noqa: E402
 
 # setelan PPO (mirip Stable-Baselines3 di train.py, disesuaikan untuk ribuan mobil)
 HORIZON = 32          # langkah per mobil sebelum belajar (kecil = lebih sering belajar)
@@ -124,11 +124,18 @@ def learn(model, optimizer, data):
             optimizer.step()
 
 
+def save_checkpoint(model, optimizer, steps, path):
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "steps": steps}, tmp)
+    os.replace(tmp, path)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(ROOT / "training" / "output_gpu"), help="folder output")
     parser.add_argument("--max-steps", type=int, default=2_000_000_000, help="batas total langkah")
     parser.add_argument("--round", type=int, default=20_000_000, help="langkah per ronde sebelum diuji")
+    parser.add_argument("--save-every", type=int, default=2_000_000, help="simpan checkpoint tiap N langkah")
     parser.add_argument("--envs", type=int, default=0, help="jumlah mobil sekaligus (0 = otomatis)")
     parser.add_argument("--hours", type=float, default=0, help="berhenti setelah N jam (0 = tanpa batas)")
     parser.add_argument("--seed", type=int, default=0, help="seed acak; beda orang = beda seed = beda agent")
@@ -142,62 +149,57 @@ def main():
           f"{n_envs} mobil sekaligus")
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    shutil.copy(ROOT / "src" / "rl_racer" / "rl_racer" / "config.py", out / "config_used.py")
-    history_path, checkpoint_path = out / "eval_history.json", out / "ppo_gpu.pt"
-    history = [] if args.fresh or not history_path.exists() else json.loads(history_path.read_text())
-
+    checkpoint_path = out / "ppo_gpu.pt"
+    history, best = prepare_output(out, "gpu", args.seed, checkpoint_path.name, args.fresh)
     model = ActorCritic().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, eps=1e-5)
     steps = 0
-    if checkpoint_path.exists() and not args.fresh:
+    if not args.fresh and checkpoint_path.exists():
         checkpoint = torch.load(checkpoint_path, map_location=device)
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         steps = checkpoint["steps"]
         print(f"Melanjutkan training dari {steps:,} langkah")
 
-    env = GpuRaceEnv(n_envs, device=device, seed=args.seed + 1000 * len(history))
+    # seed simulator: dijarakkan per orang, dan berubah tiap kali dilanjutkan (skenario baru)
+    env = GpuRaceEnv(n_envs, device=device, seed=args.seed * SEED_SPACING + len(history))
     obs = env.reset()
-    best = max(history, key=score) if history else None
     t0 = time.time()
     while steps < args.max_steps:
-        start, round_end = time.time(), steps + args.round
+        start = time.time()
+        # satu putaran belajar = HORIZON x n_envs langkah, jadi target bisa terlewati sedikit
+        round_end = min(steps + args.round, args.max_steps)
+        next_save = steps + args.save_every
         stats = {"crashes": 0, "episodes": 0, "events": Counter()}
         while steps < round_end:
             obs, data = collect(env, model, obs, stats)
             learn(model, optimizer, data)
             steps += HORIZON * n_envs
-        torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "steps": steps}, checkpoint_path)
+            if steps >= next_save:  # checkpoint: kalau putus, paling hilang save_every langkah
+                save_checkpoint(model, optimizer, steps, checkpoint_path)
+                next_save = steps + args.save_every
+        save_checkpoint(model, optimizer, steps, checkpoint_path)
         export_policy(model, out / "policy_latest.npz")
         train_time = time.time() - start
 
         report = evaluate(out / "policy_latest.npz")  # diuji di simulator acuan CPU
         report["timesteps"] = steps
-        history.append(report)
-        history_path.write_text(json.dumps(history, indent=1))
-        plot_history(history, out / "learning_curve.png")
-
-        tag = ""
-        if best is None or score(report) > score(best):
-            best, tag = report, "  <- TERBAIK, disimpan"
-            shutil.copy(out / "policy_latest.npz", out / "policy.npz")
-            shutil.copy(out / "policy_latest.npz", POLICY_PATH)
-            shutil.copy(checkpoint_path, out / "best_model.pt")
-            (out / "eval_report.txt").write_text(
-                f"Policy terbaik pada {steps:,} langkah (training GPU)\n{describe(report)}\n"
-                f"Kejadian stunt: {report['events']}\n")
+        best, is_best = record_round(out, history, report, best,
+                                     lambda folder: shutil.copy(checkpoint_path, folder / "best_model.pt"))
         crash_rate = stats["crashes"] / max(stats["episodes"], 1)
         print(f"[{steps / 1e6:6.0f} juta langkah, {args.round / train_time / 1e3:5.0f} rb langkah/s, "
-              f"nabrak {crash_rate:4.0%} episode training] uji: {describe(report)}{tag}", flush=True)
+              f"nabrak {crash_rate:4.0%} episode training] uji: {describe(report)}"
+              f"{'  <- TERBAIK, disimpan' if is_best else ''}", flush=True)
 
         if report["perfect"]:
-            print("TARGET TERCAPAI: semua episode selamat dan semua stunt berhasil.")
+            print("TARGET TERCAPAI: 20/20 episode lengkap (lap selesai, loop & lompatan berhasil, tanpa nabrak).")
             break
         if args.hours and time.time() - t0 > args.hours * 3600:
             print(f"Batas waktu {args.hours} jam tercapai, berhenti (jalankan lagi untuk melanjutkan).")
             break
-    print(f"Selesai. Policy terbaik: {describe(best)}")
+    if best and (out / "policy.npz").exists():
+        print(f"Selesai. Policy terbaik (uji pemilihan): {describe(best)}")
+        final_evaluation(out)
     print(f"Semua output ada di: {out}")
 
 

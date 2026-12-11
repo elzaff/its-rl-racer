@@ -4,6 +4,8 @@ Satu agent (policy bawaan package):
     ros2 launch rl_racer race.launch.py
 Balapan ghost 2-4 agent (policy di src/rl_racer/policies/<nama>.npz):
     ros2 launch rl_racer race.launch.py agents:=umar,budi,sari,dika laps:=3
+Kalibrasi stunt (tanpa policy, kecepatan masuk stunt tetap, lihat log [KALIBRASI]):
+    ros2 launch rl_racer race.launch.py obstacles:=0 test_speed:=13
 
 1. buat world Gazebo (obstacle acak sesuai seed, satu mobil per agent)
 2. jalankan Gazebo
@@ -26,13 +28,16 @@ def setup(context):
     arg = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     agents = [a.strip() for a in arg("agents").split(",") if a.strip()]
     laps = int(arg("laps"))
+    test_speed = float(arg("test_speed"))
     share = Path(get_package_share_directory("rl_racer"))
+    if test_speed and len(agents) != 1:
+        raise RuntimeError("Mode kalibrasi (test_speed) hanya untuk 1 mobil.")
 
     # policy tiap agent: "rl" = policy bawaan, selain itu policies/<nama>.npz
     policies = {}
     for name in agents:
         path = share / "policies" / f"{name}.npz"
-        if name != "rl" and not path.exists():
+        if name != "rl" and not test_speed and not path.exists():
             raise RuntimeError(f"Policy {path} tidak ada. Taruh {name}.npz di src/rl_racer/policies/ "
                                "lalu colcon build lagi.")
         policies[name] = "" if name == "rl" else str(path)
@@ -60,7 +65,8 @@ def setup(context):
         Node(package="ros_gz_bridge", executable="parameter_bridge", arguments=bridge_args,
              remappings=remaps, output="screen"),
         *[Node(package="rl_racer", executable="driver", namespace=name, output="screen",
-               parameters=[sim_time, {"policy": policies[name], "laps": laps}]) for name in agents],
+               parameters=[sim_time, {"policy": policies[name], "laps": laps, "test_speed": test_speed,
+                                      "start_time": float(arg("start_delay"))}]) for name in agents],
         Node(package="rl_racer", executable="scoreboard", output="screen",
              parameters=[sim_time, {"laps": laps}]),
     ]
@@ -70,6 +76,10 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("agents", default_value="rl", description="nama agent dipisah koma (maks 4)"),
         DeclareLaunchArgument("laps", default_value="3", description="jumlah lap balapan (0 = tanpa batas)"),
+        DeclareLaunchArgument("start_delay", default_value="5",
+                              description="semua mobil mulai serentak pada detik simulasi ini"),
+        DeclareLaunchArgument("test_speed", default_value="0",
+                              description="> 0: mode kalibrasi stunt dengan kecepatan ini (m/s)"),
         DeclareLaunchArgument("obstacles", default_value="10", description="jumlah obstacle"),
         DeclareLaunchArgument("seed", default_value="42", description="seed posisi obstacle"),
         DeclareLaunchArgument("gui", default_value="true", choices=["true", "false"]),

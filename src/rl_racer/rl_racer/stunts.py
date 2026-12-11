@@ -69,7 +69,7 @@ def ramp_landing(speed):
     if v_top_sq <= 0:
         return None  # tidak kuat naik ramp
     flight = v_top_sq * math.sin(2 * geo["angle"]) / G
-    if flight < RAMP["gap"] + 1.0:  # +1 m supaya roda belakang juga lewat celah
+    if flight < RAMP["gap"] + RAMP["margin"]:  # margin supaya roda belakang juga lewat celah
         return None
     return geo["takeoff"] + flight
 
@@ -77,7 +77,7 @@ def ramp_landing(speed):
 def ramp_min_speed():
     """Kecepatan minimum di kaki ramp supaya lompatan berhasil (untuk info/README)."""
     geo = ramp_geometry()
-    return math.sqrt((RAMP["gap"] + 1.0) * G / math.sin(2 * geo["angle"]) + 2 * G * geo["height"])
+    return math.sqrt((RAMP["gap"] + RAMP["margin"]) * G / math.sin(2 * geo["angle"]) + 2 * G * geo["height"])
 
 
 # =============================== 3. AUTOPILOT ===============================

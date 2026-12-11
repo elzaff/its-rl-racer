@@ -14,6 +14,7 @@ import numpy as np
 from rl_racer import config
 
 POLICY_PATH = Path(__file__).with_name("policy.npz")
+N_OBS = len(config.BEAM_ANGLES) + 3 + 4  # 36 LiDAR + kecepatan + 2 aksi sebelumnya + 4 rambu stunt = 43
 
 
 def make_observation(ranges, speed, last_action, stunt):
@@ -48,7 +49,15 @@ class Policy:
     """Jaringan saraf kecil: 43 -> 64 -> 64 -> 2, aktivasi tanh (sama seperti PPO di training)."""
 
     def __init__(self, path=POLICY_PATH):
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Policy {path} belum ada. Training dulu (training/train_gpu.py atau "
+                                    "train.py), lalu taruh policy.npz hasilnya di sini.")
         weights = np.load(path)
+        n_inputs = weights["w0"].shape[1]
+        if n_inputs != N_OBS:
+            raise ValueError(f"{path.name} dibuat untuk {n_inputs} input, padahal observasi sekarang {N_OBS}. "
+                             "Policy ini dari versi kode lama: training ulang.")
         self.layers = [(weights[f"w{i}"], weights[f"b{i}"]) for i in range(3)]
 
     def __call__(self, observation):

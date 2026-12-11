@@ -53,4 +53,6 @@ LOOP = dict(s=360.0, start=40.0, end=20.0,
 RAMP = dict(s=560.0, start=25.0, end=30.0,
             length=5.0, angle_deg=20.0, width=8.0,
             gap=5.0,              # lebar celah yang harus dilompati (m)
-            deck=10.0)            # panjang dek pendaratan (m)
+            deck=10.0,            # panjang dek pendaratan (m)
+            margin=1.0)           # lompatan harus melewati celah + margin ini (m), supaya roda
+                                  # belakang juga lewat. KALIBRASI di Gazebo, lalu training ulang.

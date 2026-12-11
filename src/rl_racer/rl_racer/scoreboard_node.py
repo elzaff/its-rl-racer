@@ -1,7 +1,8 @@
 """Papan skor balapan: dengar /race/laps dari semua driver, cetak klasemen tiap ada lap selesai.
 
 Pesan /race/laps (std_msgs/String): "nama,lap_ke,waktu_lap,waktu_total" (detik, waktu simulasi).
-Urutan: yang sudah finis (urut siapa duluan), lalu lap terbanyak, lalu waktu total tercepat.
+Urutan: yang sudah finis (urut waktu total tercepat, pakai waktu SIMULASI, bukan urutan pesan datang),
+lalu lap terbanyak, lalu waktu total tercepat.
 """
 import rclpy
 from rclpy.node import Node
@@ -10,8 +11,9 @@ from std_msgs.msg import String
 
 def standings(state, finished):
     """state: {nama: (lap, waktu_lap_terakhir, total)} -> list nama urut klasemen."""
+    done = sorted(finished, key=lambda n: state[n][2])
     rest = sorted((n for n in state if n not in finished), key=lambda n: (-state[n][0], state[n][2]))
-    return finished + rest
+    return done + rest
 
 
 class Scoreboard(Node):
@@ -27,7 +29,8 @@ class Scoreboard(Node):
         self.state[name] = (int(lap), float(lap_time), float(total))
         if self.laps_target and int(lap) >= self.laps_target and name not in self.finished:
             self.finished.append(name)
-            self.get_logger().info(f"FINIS: {name} di posisi {len(self.finished)} ({float(total):.1f} s)")
+            place = standings(self.state, self.finished).index(name) + 1
+            self.get_logger().info(f"FINIS: {name}, sementara posisi {place} ({float(total):.1f} s)")
         lines = ["=== PAPAN SKOR ==="]
         for pos, n in enumerate(standings(self.state, self.finished), 1):
             lap, last, tot = self.state[n]

@@ -102,3 +102,29 @@ def test_scoreboard_order():
     from rl_racer.scoreboard_node import standings
     state = {"a": (2, 50.0, 110.0), "b": (3, 48.0, 150.0), "c": (2, 49.0, 100.0), "d": (3, 45.0, 140.0)}
     assert standings(state, ["b"]) == ["b", "d", "c", "a"]
+
+
+def test_finish_order_uses_sim_time():
+    import pytest
+    pytest.importorskip("rclpy")
+    from rl_racer.scoreboard_node import standings
+    state = {"lambat": (3, 50.0, 160.0), "cepat": (3, 45.0, 150.0)}
+    assert standings(state, ["lambat", "cepat"]) == ["cepat", "lambat"]  # pesan "lambat" datang duluan
+
+
+def test_policy_rejects_old_size_and_missing_file(tmp_path):
+    import pytest
+    from rl_racer.policy import Policy
+    with pytest.raises(FileNotFoundError):
+        Policy(tmp_path / "tidak_ada.npz")
+    old = tmp_path / "old.npz"
+    np.savez(old, w0=np.zeros((64, 39)), b0=np.zeros(64), w1=np.zeros((64, 64)), b1=np.zeros(64),
+             w2=np.zeros((2, 64)), b2=np.zeros(2))
+    with pytest.raises(ValueError, match="39 input"):
+        Policy(old)
+
+
+def test_impossible_obstacle_count_fails_fast():
+    import pytest
+    with pytest.raises(ValueError, match="Kurangi"):
+        Track().random_obstacles(np.random.default_rng(0), 100)

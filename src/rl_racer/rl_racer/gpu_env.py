@@ -195,7 +195,7 @@ class GpuRaceEnv:
         jump = is_ramp & (before < takeoff) & (after >= takeoff)
         v_top_sq = self.speed ** 2 - 2 * config.GRAVITY * self.ramp["height"]
         flight = v_top_sq * math.sin(2 * angle) / config.GRAVITY
-        jump_ok = (v_top_sq > 0) & (flight >= ramp["gap"] + 1.0)
+        jump_ok = (v_top_sq > 0) & (flight >= ramp["gap"] + ramp["margin"])
         after = torch.where(jump & jump_ok, takeoff + flight, after)
         event[jump] = torch.where(jump_ok[jump], 3, 4)
         failed = (enter_loop & ~loop_ok) | (jump & ~jump_ok)

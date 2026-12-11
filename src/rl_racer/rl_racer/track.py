@@ -13,6 +13,7 @@ from rl_racer import config
 
 CSV_PATH = Path(__file__).with_name("waypoints_1m.csv")
 STUNTS = {"loop": config.LOOP, "ramp": config.RAMP}
+MAX_PLACEMENT_TRIES = 20_000  # supaya permintaan obstacle yang mustahil tidak macet selamanya
 
 
 class Track:
@@ -115,7 +116,9 @@ class Track:
             return min(d, self.length - d)
 
         placed = []  # (s, lateral, ukuran)
-        while len(placed) < count:
+        for _ in range(MAX_PLACEMENT_TRIES):
+            if len(placed) >= count:
+                break
             s = rng.uniform(0, self.length)
             side = rng.choice([-1, 1])
             group = [(s, side)]
@@ -127,6 +130,9 @@ class Track:
                 size = rng.uniform(*config.OBSTACLE_SIZE)
                 half = self.width[self.index_at(s_i)] / 2
                 placed.append((s_i, side_i * rng.uniform(size / 2 + 0.3, half - size / 2 - 0.2), size))
+        if len(placed) < count:
+            raise ValueError(f"Tidak bisa menaruh {count} obstacle dengan aturan jarak 20 m "
+                             f"(baru {len(placed)} yang muat). Kurangi jumlah obstacle.")
 
         obstacles = []
         for s, lateral, size in placed[:count]:
