@@ -76,11 +76,12 @@ class ActorCritic(nn.Module):
         return action, dist.log_prob(action).sum(-1), dist.entropy().sum(-1), self.critic(obs).squeeze(-1)
 
 
-def export_policy(agent, path, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL):
+def export_policy(agent, path, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, adaptive_aim=True):
     layers = [agent.actor[0], agent.actor[2], agent.actor[4]]
     weights = {
         "max_speed": np.float32(max_speed),
         "safe_grip": np.float32(safe_grip),
+        "adaptive_aim": np.float32(1.0 if adaptive_aim else 0.0),
     }
     for i, layer in enumerate(layers):
         weights[f"w{i}"] = layer.weight.detach().cpu().numpy().astype(np.float32)
@@ -92,7 +93,8 @@ def evaluate(policy_path, verbose=False):
     """Evaluate a .npz policy on all 10 full-lap benchmark layouts in CPU V15RaceEnv."""
     policy = Policy(policy_path)
     env = V15RaceEnv(max_steps=LAP_TIMEOUT_STEPS, lidar_noise=0.0,
-                     max_speed=policy.max_speed, safe_grip=policy.safe_grip)
+                     max_speed=policy.max_speed, safe_grip=policy.safe_grip,
+                     adaptive_aim=policy.adaptive_aim)
 
     finished_times = []
     distances = []
@@ -318,7 +320,7 @@ def main():
 
     env = V15RaceEnvGPU(num_envs=num_envs, device=device_str, seed=args.seed,
                         max_speed=args.max_speed, safe_grip=args.grip,
-                        domain_rand=True, lidar_noise=0.05)
+                        domain_rand=True, lidar_noise=0.05, adaptive_aim=True)
     agent = ActorCritic(obs_dim=env.obs_dim, act_dim=2).to(device)
     optimizer = torch.optim.Adam(agent.parameters(), lr=args.lr, eps=1e-5)
 
@@ -346,7 +348,7 @@ def main():
         torch.save({"model": agent.state_dict(), "optimizer": optimizer.state_dict(),
                     "timesteps": timesteps, "seed": args.seed, "agent": args.agent,
                     "max_speed": args.max_speed, "safe_grip": args.grip}, ckpt_path)
-        export_policy(agent, out / "policy_latest.npz", args.max_speed, args.grip)
+        export_policy(agent, out / "policy_latest.npz", args.max_speed, args.grip, adaptive_aim=True)
 
         train_dt = max(time.time() - start, 1e-6)
         report = evaluate(out / "policy_latest.npz")

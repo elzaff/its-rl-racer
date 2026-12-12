@@ -14,6 +14,7 @@ LIDAR_INDICES = list(range(180, 541, 10))  # 37 front rays: -90 deg .. +90 deg e
 BEAM_ANGLES = [-math.pi + i * 2.0 * math.pi / (LIDAR_SAMPLES - 1) for i in LIDAR_INDICES]
 
 CONTROL_DT = 0.05       # 20 Hz (matches race.py)
+LOOKAHEAD_TIME = 0.65   # speed-adaptive lookahead (s): L = max(AIM, 0.65 * speed)
 MAX_OFFSET = 3.5        # max lateral aim offset from corridor center (m)
 MIN_SPEED = 1.5         # min commanded speed (m/s)
 MAX_SPEED = 14.0        # max commanded speed (m/s)
@@ -39,15 +40,16 @@ def make_observation(ranges, corridor_center, current_steer, speed, last_action,
     return np.concatenate([r, [center_norm, steer_norm, speed_norm], prev]).astype(np.float32)
 
 
-def action_to_controls(action, corridor_center, max_speed=MAX_SPEED):
+def action_to_controls(action, corridor_center, max_speed=MAX_SPEED, speed=None, adaptive_aim=False):
     """Map policy action [-1, 1]^2 -> (pure_pursuit_steer_rad, target_speed_mps, target_m)."""
     aim_offset = float(np.clip(action[0], -1.0, 1.0)) * MAX_OFFSET
     target = float(corridor_center) + aim_offset
-    curvature = 2.0 * target / (AIM * AIM + target * target)
+    lookahead = max(AIM, LOOKAHEAD_TIME * float(speed)) if (adaptive_aim and speed is not None) else AIM
+    curvature = 2.0 * target / (lookahead * lookahead + target * target)
     steer = float(np.clip(math.atan(WHEELBASE * curvature), -MAX_STEERING, MAX_STEERING))
     speed_u = (float(np.clip(action[1], -1.0, 1.0)) + 1.0) * 0.5
-    speed = MIN_SPEED + speed_u * (max_speed - MIN_SPEED)
-    return steer, speed, target
+    out_speed = MIN_SPEED + speed_u * (max_speed - MIN_SPEED)
+    return steer, out_speed, target
 
 
 class Policy:
@@ -58,6 +60,7 @@ class Policy:
         self.layers = [(weights[f"w{i}"], weights[f"b{i}"]) for i in range(3)]
         self.max_speed = float(weights["max_speed"]) if "max_speed" in weights else MAX_SPEED
         self.safe_grip = float(weights["safe_grip"]) if "safe_grip" in weights else SAFE_GRIP_ACCEL
+        self.adaptive_aim = bool(float(weights["adaptive_aim"]) > 0.5) if "adaptive_aim" in weights else False
 
     def __call__(self, observation):
         h = observation
@@ -111,7 +114,10 @@ class RLDriver:
         action = self.policy(obs)
         self.last_action = action
 
-        steer, speed, target = action_to_controls(action, corridor_center, max_speed=self.policy.max_speed)
+        steer, speed, target = action_to_controls(
+            action, corridor_center, max_speed=self.policy.max_speed,
+            speed=self.est_speed, adaptive_aim=self.policy.adaptive_aim,
+        )
         max_ds = MAX_STEER_RATE * CONTROL_DT
         max_dv = MAX_ACCEL * CONTROL_DT
         self.est_speed += max(-max_dv, min(max_dv, speed - self.est_speed))

@@ -53,7 +53,7 @@ def build_wall_segments(track_rows):
 class V15RaceEnv(gym.Env):
     """2D V1.5 simulator with 20 Hz control, steering rate limit, and 37-ray front LiDAR."""
 
-    def __init__(self, max_steps=6000, lidar_noise=0.03, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL):
+    def __init__(self, max_steps=6000, lidar_noise=0.03, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, adaptive_aim=True):
         self.raw_track = load_track()
         rows = self.raw_track[:-1]  # last row duplicates start
         self.s = np.array([r["s_m"] for r in rows], dtype=np.float32)
@@ -68,6 +68,7 @@ class V15RaceEnv(gym.Env):
         self.lidar_noise = float(lidar_noise)
         self.max_speed = float(max_speed)
         self.safe_grip = float(safe_grip)
+        self.adaptive_aim = bool(adaptive_aim)
         self.observation_space = gym.spaces.Box(-1.0, 1.0, (OBS_DIM,), np.float32)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (2,), np.float32)
 
@@ -185,8 +186,11 @@ class V15RaceEnv(gym.Env):
 
     def step(self, action):
         action = np.clip(action, -1.0, 1.0).astype(np.float32)
+        prev_steer = self.steer
         center = self.corridor_center()
-        desired_steer, target_speed, _ = action_to_controls(action, center, max_speed=self.max_speed)
+        desired_steer, target_speed, _ = action_to_controls(
+            action, center, max_speed=self.max_speed, speed=self.speed, adaptive_aim=self.adaptive_aim,
+        )
 
         dt = CONTROL_DT
         max_ds = MAX_STEER_RATE * dt
@@ -210,7 +214,11 @@ class V15RaceEnv(gym.Env):
         clean_ranges = self.lidar()
         min_lidar = float(clean_ranges.min())
         clearance_pen = 0.08 * max(0.0, 1.15 - min_lidar)
-        smooth_pen = 0.02 * abs(float(action[0] - self.last_action[0])) + 0.005 * abs(float(action[1] - self.last_action[1]))
+        smooth_pen = (
+            2.0 * abs(self.steer - prev_steer)
+            + 0.02 * abs(float(action[0] - self.last_action[0]))
+            + 0.005 * abs(float(action[1] - self.last_action[1]))
+        )
         reward = 0.15 * progress - 0.025 - clearance_pen - smooth_pen - (25.0 if crashed else 0.0)
 
         self.last_action = action

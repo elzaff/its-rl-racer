@@ -21,6 +21,7 @@ from its_racer.rl_driver import (  # noqa: E402
     RLDecision,
     RLDriver,
     SAFE_GRIP_ACCEL,
+    action_to_controls,
     make_observation,
 )
 from sim_env import BOX_SIZE, V15RaceEnv, box_edges  # noqa: E402
@@ -62,6 +63,7 @@ class RLDriverTests(unittest.TestCase):
             driver = RLDriver(path)
             self.assertEqual(driver.policy.max_speed, 14.0)
             self.assertEqual(driver.policy.safe_grip, SAFE_GRIP_ACCEL)
+            self.assertFalse(driver.policy.adaptive_aim)
             dec1 = driver.decide(make_scan(offset=1.0, box=-0.55))
             self.assertIsInstance(dec1, RLDecision)
             self.assertEqual(dec1.mode, "rl")
@@ -82,16 +84,21 @@ class RLDriverTests(unittest.TestCase):
             self.assertTrue(math.isfinite(dec2.steering))
             self.assertLess(abs(dec2.center), 1.0)
 
-            # Policy with explicit max_speed / safe_grip metadata
+            # Policy with explicit max_speed / safe_grip / adaptive_aim metadata
             path16 = Path(tmp) / "p16.npz"
             np.savez(path16,
-                     max_speed=np.float32(16.0), safe_grip=np.float32(3.2),
+                     max_speed=np.float32(16.0), safe_grip=np.float32(3.2), adaptive_aim=np.float32(1.0),
                      w0=np.zeros((64, OBS_DIM), np.float32), b0=np.zeros(64, np.float32),
                      w1=np.zeros((64, 64), np.float32), b1=np.zeros(64, np.float32),
                      w2=np.zeros((2, 64), np.float32), b2=np.array([0.0, 0.0], np.float32))
             d16 = RLDriver(path16)
             self.assertAlmostEqual(d16.policy.max_speed, 16.0, places=4)
             self.assertAlmostEqual(d16.policy.safe_grip, 3.2, places=4)
+            self.assertTrue(d16.policy.adaptive_aim)
+
+            st_fixed, _, _ = action_to_controls([0.5, 1.0], 0.0, speed=15.0, adaptive_aim=False)
+            st_adapt, _, _ = action_to_controls([0.5, 1.0], 0.0, speed=15.0, adaptive_aim=True)
+            self.assertLess(abs(st_adapt), abs(st_fixed))
 
 
 class GPUEnvParityTests(unittest.TestCase):
@@ -103,9 +110,9 @@ class GPUEnvParityTests(unittest.TestCase):
             (30, 10, [0.5, 0.2]),
         ]
         n = len(scenarios)
-        cpu_envs = [V15RaceEnv(lidar_noise=0.0, max_speed=16.0, safe_grip=3.5) for _ in range(n)]
+        cpu_envs = [V15RaceEnv(lidar_noise=0.0, max_speed=16.0, safe_grip=3.5, adaptive_aim=True) for _ in range(n)]
         gpu_env = V15RaceEnvGPU(num_envs=n, device="cpu", lidar_noise=0.0, pool_size=0,
-                                max_speed=16.0, safe_grip=3.5, domain_rand=False)
+                                max_speed=16.0, safe_grip=3.5, domain_rand=False, adaptive_aim=True)
         gpu_env.reset()
 
         for i, (seed, boxes, _) in enumerate(scenarios):

@@ -22,6 +22,7 @@ from its_racer.rl_driver import (  # noqa: E402
     CONTROL_DT,
     GRIP_ACCEL,
     LIDAR_MAX_RANGE,
+    LOOKAHEAD_TIME,
     MAX_ACCEL,
     MAX_OFFSET,
     MAX_STEER_RATE,
@@ -57,7 +58,8 @@ class V15RaceEnvGPU:
 
     def __init__(self, num_envs=128, max_steps=6000, lidar_noise=0.03,
                  device="cuda", seed=0, pool_size=1024,
-                 max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, domain_rand=False, center_noise=0.20):
+                 max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, domain_rand=False, center_noise=0.20,
+                 adaptive_aim=True):
         self.num_envs = int(num_envs)
         self.max_steps = int(max_steps)
         self.lidar_noise = float(lidar_noise)
@@ -65,6 +67,7 @@ class V15RaceEnvGPU:
         self.safe_grip = float(safe_grip)
         self.domain_rand = bool(domain_rand)
         self.center_noise = float(center_noise)
+        self.adaptive_aim = bool(adaptive_aim)
         self.device = torch.device(device)
         self.rng = np.random.default_rng(seed)
         self.torch_gen = torch.Generator(device=self.device)
@@ -323,9 +326,11 @@ class V15RaceEnvGPU:
 
     def step(self, action):
         action = torch.clamp(action, -1.0, 1.0)
+        prev_steer = self.steer
         center = self.corridor_center()
         target = center + action[:, 0] * MAX_OFFSET
-        curvature_aim = 2.0 * target / (AIM * AIM + target * target)
+        lookahead = torch.clamp(self.speed * LOOKAHEAD_TIME, min=AIM) if self.adaptive_aim else AIM
+        curvature_aim = 2.0 * target / (lookahead * lookahead + target * target)
         desired_steer = torch.clamp(torch.atan(WHEELBASE * curvature_aim), -MAX_STEERING, MAX_STEERING)
         target_speed = MIN_SPEED + (action[:, 1] + 1.0) * 0.5 * (self.max_speed - MIN_SPEED)
 
@@ -353,7 +358,11 @@ class V15RaceEnvGPU:
         clean_ranges = self.lidar()
         min_lidar = clean_ranges.amin(dim=1)
         clearance_pen = 0.08 * torch.clamp(1.15 - min_lidar, min=0.0)
-        smooth_pen = 0.02 * (action[:, 0] - self.last_action[:, 0]).abs() + 0.005 * (action[:, 1] - self.last_action[:, 1]).abs()
+        smooth_pen = (
+            2.0 * (self.steer - prev_steer).abs()
+            + 0.02 * (action[:, 0] - self.last_action[:, 0]).abs()
+            + 0.005 * (action[:, 1] - self.last_action[:, 1]).abs()
+        )
         reward = 0.15 * progress - 0.025 - clearance_pen - smooth_pen - 25.0 * crashed.float()
 
         self.last_action = action
