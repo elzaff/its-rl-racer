@@ -1,7 +1,9 @@
 build/
 install/
 log/
+runs/
 __pycache__/
 *.pyc
-training/output/
-training/output_gpu/
+
+# Keep the car and circuit meshes even with global C/C++ ignore rules.
+!*.obj

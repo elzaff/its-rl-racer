@@ -1,0 +1,13 @@
+{
+  "controller": "V1.5",
+  "settings": {
+    "seed": 67,
+    "boxes": 0,
+    "max_speed": 5.0,
+    "corner_speed": 3.0,
+    "pass_speed": 2.5,
+    "detection": 10.0
+  },
+  "boxes": [],
+  "ramp_m": 566
+}

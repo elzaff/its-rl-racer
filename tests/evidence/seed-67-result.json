@@ -1,0 +1,24 @@
+{
+  "controller": "V1.5",
+  "seed": 67,
+  "boxes": 0,
+  "max_speed": 5.0,
+  "corner_speed": 3.0,
+  "pass_speed": 2.5,
+  "detection": 10.0,
+  "status": "FINISHED",
+  "reason": "one clean lap",
+  "elapsed_s": 241.04,
+  "sim_s": 242.04,
+  "contact": null,
+  "pose": [
+    -0.19335610505635248,
+    0.06257694393264841,
+    0.3250072157673351,
+    242.04
+  ],
+  "last_mode": "center",
+  "measured_mps": 4.9927659279188905,
+  "yaw_deg": 146.37487036855157,
+  "checkpoints": 3
+}
