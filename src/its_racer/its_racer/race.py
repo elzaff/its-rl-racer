@@ -16,7 +16,7 @@ from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 
 from its_racer.circuit import crossed, load_track
-from its_racer.driving import Decision, Steering, rule_speed
+from its_racer.driving import WHEELBASE, Decision, Steering, rule_speed
 from its_racer.rl_driver import RLDriver
 
 SCAN_TIMEOUT = 0.4
@@ -157,7 +157,10 @@ class Race(Node):
             speed = rule_speed(decision, self.settings)
         command = Twist()
         command.linear.x = speed
-        command.angular.z = speed * math.tan(decision.steering) / PLUGIN_WHEELBASE
+        # The plugin turns the car at the commanded yaw rate. The RL policy was trained on a
+        # bicycle model with the real 1.51 m wheelbase, so convert with that; V1.5 keeps its tuning.
+        wheelbase = WHEELBASE if decision.mode == "rl" else PLUGIN_WHEELBASE
+        command.angular.z = speed * math.tan(decision.steering) / wheelbase
         self.commands.publish(command)
         self.show_decision(decision, speed, now, age)
         if decision.mode != self.mode:

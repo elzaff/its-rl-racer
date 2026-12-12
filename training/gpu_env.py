@@ -29,6 +29,7 @@ from its_racer.rl_driver import (  # noqa: E402
     MIN_SPEED,
     OBS_DIM,
     SAFE_GRIP_ACCEL,
+    STEER_DELAY_STEPS,
 )
 from its_racer.settings import BOX_SLOTS  # noqa: E402
 from sim_env import BOX_SIZE, box_edges, build_wall_segments  # noqa: E402
@@ -59,7 +60,8 @@ class V15RaceEnvGPU:
     def __init__(self, num_envs=128, max_steps=6000, lidar_noise=0.03,
                  device="cuda", seed=0, pool_size=1024,
                  max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, domain_rand=False, center_noise=0.20,
-                 adaptive_aim=True):
+                 adaptive_aim=True, steer_delay=STEER_DELAY_STEPS):
+        self.steer_delay = int(steer_delay)
         self.num_envs = int(num_envs)
         self.max_steps = int(max_steps)
         self.lidar_noise = float(lidar_noise)
@@ -111,6 +113,9 @@ class V15RaceEnvGPU:
         self.steps = torch.zeros(B, dtype=torch.long, device=self.device)
         self.env_grip = torch.full((B,), self.safe_grip, dtype=torch.float32, device=self.device)
         self.env_accel = torch.full((B,), MAX_ACCEL, dtype=torch.float32, device=self.device)
+        # Steering command history: column d holds the command from d steps ago.
+        self.steer_hist = torch.zeros((B, self.steer_delay + 2), dtype=torch.float32, device=self.device)
+        self.env_delay = torch.full((B,), self.steer_delay, dtype=torch.long, device=self.device)
         self.obs_seg = torch.tensor(DUMMY_SEG, device=self.device).view(1, 1, 4).expand(B, self.max_obs_segs, 4).clone()
 
     def _random_boxes(self, count):
@@ -313,6 +318,7 @@ class V15RaceEnvGPU:
         self.y[env_ids] = ys
         self.yaw[env_ids] = yaws
         self.steer[env_ids] = 0.0
+        self.steer_hist[env_ids] = 0.0
         self.speed[env_ids] = self._rand((m,)) * 8.0
         self.index[env_ids] = idxs
         self.last_action[env_ids] = 0.0
@@ -320,9 +326,14 @@ class V15RaceEnvGPU:
         if self.domain_rand:
             self.env_grip[env_ids] = max(2.5, self.safe_grip - 0.5) + self._rand((m,)) * 1.0
             self.env_accel[env_ids] = 2.6 + self._rand((m,)) * 0.6
+            # delay in [d-1, d+1] steps so the policy tolerates small timing differences
+            lo = max(0, self.steer_delay - 1)
+            self.env_delay[env_ids] = torch.randint(lo, self.steer_delay + 2, (m,), device=self.device,
+                                                    generator=self.torch_gen)
         else:
             self.env_grip[env_ids] = self.safe_grip
             self.env_accel[env_ids] = MAX_ACCEL
+            self.env_delay[env_ids] = self.steer_delay
 
     def step(self, action):
         action = torch.clamp(action, -1.0, 1.0)
@@ -343,7 +354,12 @@ class V15RaceEnvGPU:
         self.steer = torch.clamp(self.steer + torch.clamp(desired_steer - self.steer, -max_ds, max_ds),
                                  -max_steer_grip, max_steer_grip)
 
-        curvature = torch.tan(self.steer) / WHEELBASE
+        # self.steer is the command (what the driver observes); the wheels act on it
+        # env_delay control steps later, as measured in Gazebo.
+        self.steer_hist = torch.roll(self.steer_hist, 1, dims=1)
+        self.steer_hist[:, 0] = self.steer
+        applied_steer = self.steer_hist[torch.arange(self.num_envs, device=self.device), self.env_delay]
+        curvature = torch.tan(applied_steer) / WHEELBASE
         self.yaw = self.yaw + self.speed * curvature * dt
         self.x = self.x + self.speed * torch.cos(self.yaw) * dt
         self.y = self.y + self.speed * torch.sin(self.yaw) * dt

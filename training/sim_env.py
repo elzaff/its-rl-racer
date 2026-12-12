@@ -1,6 +1,7 @@
 """Canonical 2D CPU simulator matching ITS Racer V1.5 (for evaluation and GPU parity tests)."""
 import math
 import sys
+from collections import deque
 from pathlib import Path
 
 import gymnasium as gym
@@ -23,6 +24,7 @@ from its_racer.rl_driver import (  # noqa: E402
     MAX_STEER_RATE,
     OBS_DIM,
     SAFE_GRIP_ACCEL,
+    STEER_DELAY_STEPS,
     action_to_controls,
     make_observation,
 )
@@ -53,7 +55,10 @@ def build_wall_segments(track_rows):
 class V15RaceEnv(gym.Env):
     """2D V1.5 simulator with 20 Hz control, steering rate limit, and 37-ray front LiDAR."""
 
-    def __init__(self, max_steps=6000, lidar_noise=0.03, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, adaptive_aim=True):
+    def __init__(self, max_steps=6000, lidar_noise=0.03, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL,
+                 adaptive_aim=True, steer_delay=STEER_DELAY_STEPS):
+        self.steer_delay = int(steer_delay)
+        self.steer_queue = deque([0.0] * self.steer_delay)
         self.raw_track = load_track()
         rows = self.raw_track[:-1]  # last row duplicates start
         self.s = np.array([r["s_m"] for r in rows], dtype=np.float32)
@@ -179,6 +184,7 @@ class V15RaceEnv(gym.Env):
             self.speed = float(rng.uniform(0.0, 8.0))
 
         self.steer = 0.0
+        self.steer_queue = deque([0.0] * self.steer_delay)
         self.index = self._nearest_index(self.x, self.y)
         self.last_action = np.zeros(2, dtype=np.float32)
         self.steps = 0
@@ -201,7 +207,11 @@ class V15RaceEnv(gym.Env):
         self.steer += float(np.clip(desired_steer - self.steer, -max_ds, max_ds))
         self.steer = max(-max_steer_grip, min(max_steer_grip, self.steer))
 
-        curvature = math.tan(self.steer) / WHEELBASE
+        # self.steer is the command (what the driver observes); the wheels act on it
+        # steer_delay control steps later, as measured in Gazebo.
+        self.steer_queue.append(self.steer)
+        applied_steer = self.steer_queue.popleft()
+        curvature = math.tan(applied_steer) / WHEELBASE
         self.yaw += self.speed * curvature * dt
         self.x += self.speed * math.cos(self.yaw) * dt
         self.y += self.speed * math.sin(self.yaw) * dt

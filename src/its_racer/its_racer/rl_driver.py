@@ -22,6 +22,7 @@ MAX_ACCEL = 3.0         # m/s^2 (AckermannSteering plugin)
 MAX_STEER_RATE = 1.0    # rad/s (model.sdf steering joint velocity limit)
 GRIP_ACCEL = 4.0        # lateral tire grip limit (m/s^2)
 SAFE_GRIP_ACCEL = 3.5   # conservative Gazebo steering grip clamp (m/s^2)
+STEER_DELAY_STEPS = 4  # measured Gazebo delay from steering command to yaw response (0.20 s)
 CAR_RADIUS = 0.80       # collision circle radius (m)
 CAR_CIRCLES = (-0.65, 0.35)
 

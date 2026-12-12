@@ -151,5 +151,26 @@ class GPUEnvParityTests(unittest.TestCase):
                     alive[i] = False
 
 
+class SteerDelayTests(unittest.TestCase):
+    def test_steering_acts_after_delay(self):
+        for delay in (0, 4):
+            cpu = V15RaceEnv(lidar_noise=0.0, steer_delay=delay)
+            gpu = V15RaceEnvGPU(num_envs=1, device="cpu", lidar_noise=0.0, pool_size=0, steer_delay=delay)
+            cpu.reset(seed=2, boxes=0, start_line=True)
+            gpu.reset()
+            gpu.x[0], gpu.y[0], gpu.yaw[0] = cpu.x, cpu.y, cpu.yaw
+            gpu.speed[0], gpu.index[0], gpu.steer[0] = 8.0, cpu.index, 0.0
+            cpu.speed = 8.0
+            yaw0 = cpu.yaw
+            action = np.array([1.0, 0.0], dtype=np.float32)
+            for step in range(delay + 2):
+                cpu.step(action)
+                gpu.step(torch.from_numpy(action[None]))
+                self.assertAlmostEqual(float(gpu.yaw[0]), cpu.yaw, places=4)
+                if step < delay:
+                    self.assertAlmostEqual(cpu.yaw, yaw0, places=6)
+            self.assertNotAlmostEqual(cpu.yaw, yaw0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()
