@@ -17,6 +17,7 @@ from std_msgs.msg import String
 
 from its_racer.circuit import crossed, load_track
 from its_racer.driving import Decision, Steering, rule_speed
+from its_racer.rl_driver import RLDriver
 
 SCAN_TIMEOUT = 0.4
 TIME_LIMIT = 600.0
@@ -32,7 +33,14 @@ class Race(Node):
         super().__init__("its_race")
         self.folder = Path(self.declare_parameter("run_dir", "").value)
         self.settings = json.loads((self.folder / "settings.json").read_text())["settings"]
-        self.driver = Steering(self.settings["detection"])
+        ctrl = self.declare_parameter("controller", "v1.5").value
+        policy_path = self.declare_parameter("policy", "").value
+        if ctrl == "rl":
+            self.driver = RLDriver(policy_path)
+            self.controller_name = f"rl:{Path(policy_path).stem}"
+        else:
+            self.driver = Steering(self.settings["detection"])
+            self.controller_name = "V1.5"
         self.scan = None
         self.pose = None
         self.speed = 0.0
@@ -111,13 +119,13 @@ class Race(Node):
             return
         self.commands.publish(Twist())
         elapsed = round(max(0.0, stamp - self.start), 3)
-        self.result = dict(controller="V1.5", **self.settings, status=status, reason=reason,
+        self.result = dict(controller=getattr(self, "controller_name", "V1.5"), **self.settings, status=status, reason=reason,
                            elapsed_s=elapsed, sim_s=stamp, contact=contact, pose=self.pose,
                            last_mode=self.mode, measured_mps=self.speed, yaw_deg=self.yaw,
                            checkpoints=min(self.gate, 3))
         (self.folder / "result.json").write_text(json.dumps(self.result, indent=2))
         self.get_logger().info(
-            f"V1.5 | seed {self.settings['seed']} | boxes {self.settings['boxes']} | "
+            f"{self.result['controller']} | seed {self.settings['seed']} | boxes {self.settings['boxes']} | "
             f"{status} | {elapsed:.3f} s | {reason}")
         self.get_logger().info("Attempt ended. Close Gazebo to exit.")
 
@@ -144,7 +152,9 @@ class Race(Node):
             return
 
         decision = self.driver.decide(self.scan) if fresh else Decision("stale sensor data")
-        speed = rule_speed(decision, self.settings)
+        speed = getattr(decision, "speed", None)
+        if speed is None:
+            speed = rule_speed(decision, self.settings)
         command = Twist()
         command.linear.x = speed
         command.angular.z = speed * math.tan(decision.steering) / PLUGIN_WHEELBASE

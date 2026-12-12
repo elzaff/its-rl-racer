@@ -32,15 +32,34 @@ def start_race(context):
 
     settings = {key: type(default)(arg(key)) for key, (_, default) in FIELDS.items()}
     validate(settings)
+    controller = arg("controller")
+    agent = arg("agent").strip()
+    share = Path(get_package_share_directory("its_racer"))
+    policy_path = ""
+    if controller == "rl":
+        if agent and Path(agent).is_file():
+            policy_path = str(Path(agent).resolve())
+        elif agent:
+            candidate = share / "policies" / f"{agent}.npz"
+            if not candidate.is_file():
+                raise RuntimeError(f"Policy {candidate} not found. Place {agent}.npz in src/its_racer/policies/ and rebuild.")
+            policy_path = str(candidate)
+        else:
+            found = sorted((share / "policies").glob("*.npz")) if (share / "policies").is_dir() else []
+            if not found:
+                raise RuntimeError("No .npz policy found in share/its_racer/policies/. Pass agent:=<name> or rebuild with a policy.")
+            policy_path = str(found[0])
+            agent = found[0].stem
+    ctrl_label = f"rl:{Path(policy_path).stem if policy_path else agent}" if controller == "rl" else "V1.5"
+
     folder = Path(arg("run_dir")).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     track = load_track()
     boxes = place_boxes(track, BOX_SLOTS, settings["boxes"], settings["seed"])
-    metadata = dict(controller="V1.5", settings=settings, boxes=boxes, ramp_m=566)
+    metadata = dict(controller=ctrl_label, settings=settings, boxes=boxes, ramp_m=566)
     (folder / "settings.json").write_text(json.dumps(metadata, indent=2))
     world = folder / "its.sdf"
     world.write_text(build_world(track, boxes, settings["pace"]))
-    share = Path(get_package_share_directory("its_racer"))
     gazebo = ["gz", "sim"]
     camera = []
     if arg("gui") == "true":
@@ -71,7 +90,10 @@ def start_race(context):
                          ("/model/race_car/cmd_vel", "/cmd_vel")],
              on_exit=[Shutdown(reason="Bridge exited")]),
         Node(package="its_racer", executable="race", output="screen",
-             parameters=[{"use_sim_time": True, "run_dir": ParameterValue(str(folder), value_type=str)}],
+             parameters=[{"use_sim_time": True,
+                          "run_dir": ParameterValue(str(folder), value_type=str),
+                          "controller": ParameterValue(controller, value_type=str),
+                          "policy": ParameterValue(policy_path, value_type=str)}],
              on_exit=[Shutdown(reason="Controller exited")]),
     ]
 
@@ -82,6 +104,8 @@ def generate_launch_description():
         DeclareLaunchArgument("run_dir", default_value=str(run)),
         DeclareLaunchArgument("gui", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("paused", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("controller", default_value="v1.5", choices=["v1.5", "rl"]),
+        DeclareLaunchArgument("agent", default_value=""),
         *[DeclareLaunchArgument(name, default_value=str(default), description=label)
           for name, (label, default) in FIELDS.items()],
         OpaqueFunction(function=start_race),

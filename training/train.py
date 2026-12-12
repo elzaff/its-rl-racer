@@ -1,0 +1,381 @@
+"""GPU PPO trainer & multi-agent benchmark for ITS Racer Path A2 (Semi-RL).
+
+Examples:
+    python training/train.py --agent umar --seed 1
+    python training/train.py --eval src/its_racer/policies/umar.npz
+    python training/train.py --compare
+"""
+import argparse
+import json
+import math
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.distributions import Normal
+
+ROOT = Path(__file__).resolve().parents[1]
+TRAIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "src" / "its_racer"))
+sys.path.insert(0, str(TRAIN_DIR))
+
+from gpu_env import V15RaceEnvGPU  # noqa: E402
+from its_racer.rl_driver import CONTROL_DT, OBS_DIM, SAFE_GRIP_ACCEL, Policy  # noqa: E402
+from sim_env import V15RaceEnv  # noqa: E402
+
+POLICIES_DIR = ROOT / "src" / "its_racer" / "policies"
+
+# 10 full-lap benchmark layouts: (seed, boxes)
+BENCHMARK_CASES = [
+    (2, 0), (2, 1), (86, 1), (42, 5), (67, 5),
+    (10, 8), (20, 9), (30, 10), (40, 11), (50, 11),
+]
+LAP_TIMEOUT_STEPS = 6000  # 300 sim seconds at 20 Hz
+
+
+def layer_init(layer, std=math.sqrt(2.0), bias_const=0.0):
+    nn.init.orthogonal_(layer.weight, std)
+    nn.init.constant_(layer.bias, bias_const)
+    return layer
+
+
+class ActorCritic(nn.Module):
+    """PPO Actor-Critic: 42 -> 64 (tanh) -> 64 (tanh) -> 2, matching rl_driver.Policy."""
+
+    def __init__(self, obs_dim=OBS_DIM, act_dim=2):
+        super().__init__()
+        self.actor = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, act_dim), std=0.01),
+        )
+        self.critic = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 1), std=1.0),
+        )
+        self.log_std = nn.Parameter(torch.zeros(act_dim))
+
+    def get_value(self, obs):
+        return self.critic(obs).squeeze(-1)
+
+    def get_action_and_value(self, obs, action=None):
+        mean = self.actor(obs)
+        std = self.log_std.exp().expand_as(mean)
+        dist = Normal(mean, std)
+        if action is None:
+            action = dist.sample()
+        return action, dist.log_prob(action).sum(-1), dist.entropy().sum(-1), self.critic(obs).squeeze(-1)
+
+
+def export_policy(agent, path, max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL):
+    layers = [agent.actor[0], agent.actor[2], agent.actor[4]]
+    weights = {
+        "max_speed": np.float32(max_speed),
+        "safe_grip": np.float32(safe_grip),
+    }
+    for i, layer in enumerate(layers):
+        weights[f"w{i}"] = layer.weight.detach().cpu().numpy().astype(np.float32)
+        weights[f"b{i}"] = layer.bias.detach().cpu().numpy().astype(np.float32)
+    np.savez(path, **weights)
+
+
+def evaluate(policy_path, verbose=False):
+    """Evaluate a .npz policy on all 10 full-lap benchmark layouts in CPU V15RaceEnv."""
+    policy = Policy(policy_path)
+    env = V15RaceEnv(max_steps=LAP_TIMEOUT_STEPS, lidar_noise=0.0,
+                     max_speed=policy.max_speed, safe_grip=policy.safe_grip)
+
+    finished_times = []
+    distances = []
+    speeds = []
+    total_time = 0.0
+    seed42_5box_s = None
+    details = []
+
+    for seed, boxes in BENCHMARK_CASES:
+        obs, _ = env.reset(seed=seed, boxes=boxes, start_line=True)
+        dist = 0.0
+        steps = 0
+        crashed = False
+        finished = False
+        while steps < LAP_TIMEOUT_STEPS:
+            obs, _, crashed, truncated, info = env.step(policy(obs))
+            dist += info["progress"]
+            speeds.append(env.speed)
+            steps += 1
+            if crashed:
+                break
+            if dist >= env.length - 2.0:
+                finished = True
+                break
+            if truncated:
+                break
+
+        lap_s = steps * CONTROL_DT if finished else None
+        if finished:
+            finished_times.append(lap_s)
+            total_time += lap_s
+            if (seed, boxes) == (42, 5):
+                seed42_5box_s = lap_s
+        else:
+            total_time += LAP_TIMEOUT_STEPS * CONTROL_DT
+
+        distances.append(dist)
+        status = f"FINISHED {lap_s:6.2f}s" if finished else ("CRASH" if crashed else "TIMEOUT")
+        details.append(dict(seed=seed, boxes=boxes, finished=finished, lap_s=lap_s, dist_m=dist, status=status))
+        if verbose:
+            print(f"  seed={seed:2d} boxes={boxes:2d} -> {status:16s} ({dist:6.1f} m)")
+
+    mean_lap = float(np.mean(finished_times)) if finished_times else None
+    return dict(
+        episodes=len(BENCHMARK_CASES),
+        finished=len(finished_times),
+        mean_lap_time_s=mean_lap,
+        total_time_s=float(total_time),
+        seed42_5box_s=seed42_5box_s,
+        mean_distance_m=float(np.mean(distances)),
+        mean_speed_mps=float(np.mean(speeds)) if speeds else 0.0,
+        max_speed=policy.max_speed,
+        safe_grip=policy.safe_grip,
+        details=details,
+    )
+
+
+def score(report):
+    return (report["finished"], -report["total_time_s"], report["mean_distance_m"])
+
+
+def describe(report):
+    lap_str = f"{report['mean_lap_time_s']:.1f}s" if report["mean_lap_time_s"] is not None else "n/a"
+    s42 = f", 42/5={report['seed42_5box_s']:.1f}s" if report["seed42_5box_s"] is not None else ""
+    ms = f" max={report['max_speed']:.0f}" if "max_speed" in report else ""
+    return (f"{report['finished']}/{report['episodes']} laps, mean_lap={lap_str}{s42}, "
+            f"avg_dist={report['mean_distance_m']:.0f}m @ {report['mean_speed_mps']:.1f} m/s{ms}")
+
+
+def plot_history(history, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    steps = [h["timesteps"] / 1e6 for h in history]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    axes[0].plot(steps, [h["finished"] for h in history], "o-")
+    axes[0].set(title=f"Laps Finished (out of {len(BENCHMARK_CASES)})", xlabel="M steps", ylim=(-0.5, len(BENCHMARK_CASES) + 0.5))
+    axes[1].plot(steps, [h["mean_lap_time_s"] if h["mean_lap_time_s"] is not None else np.nan for h in history], "o-")
+    axes[1].set(title="Mean Lap Time (s, lower=faster)", xlabel="M steps")
+    axes[2].plot(steps, [h["mean_distance_m"] for h in history], "o-")
+    axes[2].set(title="Mean Distance (m)", xlabel="M steps")
+    fig.tight_layout()
+    fig.savefig(path, dpi=90)
+    plt.close(fig)
+
+
+def compare_policies(paths=None):
+    """Evaluate all agent policies and print a ranked leaderboard."""
+    if not paths:
+        paths = sorted(POLICIES_DIR.glob("*.npz"))
+    if not paths:
+        print(f"No .npz policies found in {POLICIES_DIR}")
+        return
+    results = []
+    for p in paths:
+        p = Path(p)
+        rep = evaluate(p, verbose=False)
+        results.append((p, rep))
+    results.sort(key=lambda item: score(item[1]), reverse=True)
+    print("\n=== AGENT LEADERBOARD (10-lap V1.5 Benchmark) ===")
+    for rank, (p, rep) in enumerate(results, 1):
+        print(f"{rank:2d}. {p.stem:16s} | {describe(rep)}")
+
+
+def train_round(env, agent, optimizer, next_obs, round_steps, n_steps,
+                gamma=0.99, gae_lambda=0.95, clip_coef=0.2, ent_coef=0.001,
+                vf_coef=0.5, update_epochs=10, max_grad_norm=0.5):
+    device = env.device
+    num_envs = env.num_envs
+    batch_size = num_envs * n_steps
+    minibatch_size = min(512, max(128, batch_size // 16))
+    num_updates = max(1, math.ceil(round_steps / batch_size))
+
+    b_obs = torch.zeros((n_steps, num_envs, env.obs_dim), device=device)
+    b_act = torch.zeros((n_steps, num_envs, 2), device=device)
+    b_logp = torch.zeros((n_steps, num_envs), device=device)
+    b_rew = torch.zeros((n_steps, num_envs), device=device)
+    b_done = torch.zeros((n_steps, num_envs), device=device)
+    b_val = torch.zeros((n_steps, num_envs), device=device)
+
+    steps_done = 0
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(n_steps):
+                b_obs[t] = next_obs
+                action, logp, _, value = agent.get_action_and_value(next_obs)
+                b_act[t] = action
+                b_logp[t] = logp
+                b_val[t] = value
+
+                next_obs, reward, crashed, truncated, terminal_obs = env.step(action)
+                trunc_only = truncated & (~crashed)
+                if trunc_only.any():
+                    reward = reward.clone()
+                    reward[trunc_only] += gamma * agent.get_value(terminal_obs[trunc_only])
+                b_rew[t] = reward
+                b_done[t] = (crashed | truncated).float()
+
+            next_value = agent.get_value(next_obs)
+            advantages = torch.zeros_like(b_rew)
+            last_gae = 0.0
+            for t in reversed(range(n_steps)):
+                non_terminal = 1.0 - b_done[t]
+                next_val = next_value if t == n_steps - 1 else b_val[t + 1]
+                delta = b_rew[t] + gamma * next_val * non_terminal - b_val[t]
+                last_gae = delta + gamma * gae_lambda * non_terminal * last_gae
+                advantages[t] = last_gae
+            returns = advantages + b_val
+
+        f_obs = b_obs.reshape(-1, env.obs_dim)
+        f_act = b_act.reshape(-1, 2)
+        f_logp = b_logp.reshape(-1)
+        f_adv = advantages.reshape(-1)
+        f_ret = returns.reshape(-1)
+
+        inds = torch.arange(batch_size, device=device)
+        for _ in range(update_epochs):
+            perm = inds[torch.randperm(batch_size, device=device)]
+            for start in range(0, batch_size, minibatch_size):
+                mb = perm[start:start + minibatch_size]
+                _, new_logp, entropy, new_val = agent.get_action_and_value(f_obs[mb], f_act[mb])
+                ratio = (new_logp - f_logp[mb]).exp()
+
+                mb_adv = f_adv[mb]
+                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                pg_loss1 = -mb_adv * ratio
+                pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                v_loss = 0.5 * ((new_val - f_ret[mb]) ** 2).mean()
+                loss = pg_loss - ent_coef * entropy.mean() + vf_coef * v_loss
+
+                optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
+                optimizer.step()
+
+        steps_done += batch_size
+    return next_obs, steps_done
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--agent", default="agent1", help="agent name (installs to src/its_racer/policies/<agent>.npz)")
+    parser.add_argument("--out", default="", help="output folder (default: training/output/<agent>)")
+    parser.add_argument("--max-steps", type=int, default=20_000_000)
+    parser.add_argument("--round", type=int, default=1_000_000)
+    parser.add_argument("--envs", type=int, default=0, help="parallel envs (0 = auto: 128 GPU / 32 CPU)")
+    parser.add_argument("--n-steps", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--max-speed", type=float, default=16.0, help="max commanded speed (m/s)")
+    parser.add_argument("--grip", type=float, default=SAFE_GRIP_ACCEL, help="lateral grip limit (m/s^2)")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--eval", metavar="POLICY_PATH", default="", help="evaluate a single .npz policy")
+    parser.add_argument("--compare", action="store_true", help="rank all .npz policies in src/its_racer/policies/")
+    parser.add_argument("--no-install", action="store_true", help="do not copy best policy to src/its_racer/policies/")
+    args = parser.parse_args()
+
+    if args.compare:
+        compare_policies()
+        return
+    if args.eval:
+        print(f"Evaluating {args.eval}:")
+        rep = evaluate(args.eval, verbose=True)
+        print("Summary:", describe(rep))
+        return
+
+    device_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    device = torch.device(device_str)
+    num_envs = args.envs if args.envs > 0 else (128 if device.type == "cuda" else 32)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    out = Path(args.out) if args.out else (ROOT / "training" / "output" / args.agent)
+    out.mkdir(parents=True, exist_ok=True)
+    history_path, ckpt_path = out / "eval_history.json", out / "ppo_model.pt"
+    history = [] if args.fresh or not history_path.exists() else json.loads(history_path.read_text())
+
+    env = V15RaceEnvGPU(num_envs=num_envs, device=device_str, seed=args.seed,
+                        max_speed=args.max_speed, safe_grip=args.grip,
+                        domain_rand=True, lidar_noise=0.05)
+    agent = ActorCritic(obs_dim=env.obs_dim, act_dim=2).to(device)
+    optimizer = torch.optim.Adam(agent.parameters(), lr=args.lr, eps=1e-5)
+
+    timesteps = 0
+    if ckpt_path.exists() and not args.fresh:
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        agent.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        timesteps = int(ckpt["timesteps"])
+        print(f"Resuming '{args.agent}' from {timesteps:,} steps on {device_str} "
+              f"({num_envs} envs, max_speed={args.max_speed}, grip={args.grip})")
+    else:
+        print(f"Starting '{args.agent}' (seed={args.seed}) on {device_str} "
+              f"({num_envs} envs, n_steps={args.n_steps}, max_speed={args.max_speed}, grip={args.grip})")
+
+    next_obs = env.reset()
+    best = max(history, key=score) if history else None
+
+    while timesteps < args.max_steps:
+        start = time.time()
+        env.refresh_obstacles()
+        next_obs, steps_done = train_round(env, agent, optimizer, next_obs, args.round, args.n_steps)
+        timesteps += steps_done
+
+        torch.save({"model": agent.state_dict(), "optimizer": optimizer.state_dict(),
+                    "timesteps": timesteps, "seed": args.seed, "agent": args.agent,
+                    "max_speed": args.max_speed, "safe_grip": args.grip}, ckpt_path)
+        export_policy(agent, out / "policy_latest.npz", args.max_speed, args.grip)
+
+        train_dt = max(time.time() - start, 1e-6)
+        report = evaluate(out / "policy_latest.npz")
+        report["timesteps"] = timesteps
+        history.append(report)
+        history_path.write_text(json.dumps(history, indent=1))
+        plot_history(history, out / "learning_curve.png")
+
+        tag = ""
+        if best is None or score(report) > score(best):
+            best, tag = report, "  <- BEST, saved"
+            shutil.copy(out / "policy_latest.npz", out / "policy.npz")
+            if not args.no_install:
+                POLICIES_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy(out / "policy_latest.npz", POLICIES_DIR / f"{args.agent}.npz")
+            torch.save({"model": agent.state_dict(), "optimizer": optimizer.state_dict(),
+                        "timesteps": timesteps, "seed": args.seed, "agent": args.agent}, out / "best_model.pt")
+            lines = [f"Agent: {args.agent} (seed={args.seed}) @ {timesteps:,} steps", describe(report), ""]
+            lines += [f"  seed={d['seed']:2d} boxes={d['boxes']:2d} -> {d['status']:16s} ({d['dist_m']:6.1f} m)"
+                      for d in report["details"]]
+            (out / "eval_report.txt").write_text("\n".join(lines) + "\n")
+
+        sps = steps_done / train_dt
+        print(f"[{timesteps / 1e6:5.2f}M steps, {train_dt:4.1f}s ({sps:,.0f} steps/s)] "
+              f"{describe(report)}{tag}", flush=True)
+
+    print(f"Done '{args.agent}'. Best: {describe(best)}")
+    print(f"Outputs: {out}")
+
+
+if __name__ == "__main__":
+    main()

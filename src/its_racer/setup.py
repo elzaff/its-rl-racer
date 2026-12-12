@@ -7,6 +7,7 @@ assets = [
     ("share/ament_index/resource_index/packages", ["resource/its_racer"]),
     ("share/its_racer", ["package.xml"]),
     ("share/its_racer/launch", glob("launch/race.*")),
+    ("share/its_racer/policies", glob("policies/*.npz")),
 ]
 for folder in ("race_car", "kenney", "kenney/meshes", "sirkuit_its/meshes"):
     files = [str(p) for p in Path("models", folder).iterdir() if p.is_file()]
