@@ -2,15 +2,54 @@
 
 An autonomous race car attempting timed laps of the custom ITS Circuit in ROS 2 + Gazebo, supporting both the group's **V1.5** Topic B reactive LiDAR baseline (`controller:=v1.5`) and a **Path A2 Semi-RL** pure-LiDAR policy (`controller:=rl`).
 
-### Repository Components
+## Final project requirements
 
-| Requirement | Location |
-|---|---|
-| ROS 2 workspace & package | `src/its_racer/` (`package.xml`, `setup.py`) |
-| Single-command launch file | `src/its_racer/launch/race.launch.py` |
-| Custom Python nodes | `src/its_racer/its_racer/race.py`, `driving.py`, `rl_driver.py`, `terminal.py` |
-| Custom Gazebo world & models | `src/its_racer/its_racer/world.py`, `src/its_racer/models/sirkuit_its/`, `src/its_racer/models/race_car/model.sdf` (generates custom Sirkuit ITS `its.sdf` with walls, 0.30 m ramp, and seeded boxes) |
-| Reproducible docs & RL training | `README.md`, `training/train.py`, `training/colab.ipynb` |
+| # | Requirement | Where it is |
+|---:|---|---|
+| 1 | ROS 2 workspace with our own package | This repository is the workspace. The package is [`src/its_racer`](src/its_racer) (`package.xml`, `setup.py`) |
+| 2 | One launch file that brings everything up | [`race.launch.py`](src/its_racer/launch/race.launch.py) starts Gazebo, the ROS bridge and the driver node |
+| 3 | Our own Python node (at least 30 lines of logic) | [`race.py`](src/its_racer/its_racer/race.py) is the `race` node. Its decisions come from [`driving.py`](src/its_racer/its_racer/driving.py) (rules) or [`rl_driver.py`](src/its_racer/its_racer/rl_driver.py) (RL) |
+| 4 | Custom Gazebo world | [`world.py`](src/its_racer/its_racer/world.py) generates the ITS Circuit world at launch: road, walls, ramp and seeded boxes. The result is saved as `its.sdf` in the run folder |
+| 5 | README with reproducible instructions | [Quick start](#quick-start-from-a-clean-ubuntu-2404) below |
+
+## Quick start from a clean Ubuntu 24.04
+
+Works on native Ubuntu 24.04 or WSL2 with WSLg. Install [ROS 2 Jazzy](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html) first, then run these steps in order.
+
+**1. Install the tools** (once)
+
+```bash
+sudo apt update
+sudo apt install git ros-jazzy-ros-gz python3-colcon-common-extensions python3-rosdep
+sudo rosdep init      # skip if it says the default sources list already exists
+rosdep update
+```
+
+`ros-jazzy-ros-gz` includes Gazebo Harmonic and the ROS bridge.
+
+**2. Get the code, install its dependencies and build**
+
+```bash
+mkdir -p ~/its && cd ~/its
+git clone https://github.com/elzaff/its-rl-racer.git
+cd its-rl-racer
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src -y
+colcon --log-base ../its-racer-runtime/log build --base-paths src --build-base ../its-racer-runtime/build --install-base ../its-racer-runtime/install
+```
+
+The build should end with `Summary: 1 package finished`.
+
+**3. Run everything with one command**
+
+```bash
+source ../its-racer-runtime/install/setup.bash
+ros2 launch its_racer race.launch.py seed:=42 boxes:=5 paused:=false
+```
+
+Gazebo opens with the ITS Circuit and the car starts driving by itself. The terminal prints `GO | timer started`, then checkpoints 1 to 3 and the final result. The same `seed` and `boxes` always give the same obstacle layout. Press Ctrl+C to stop.
+
+In a new terminal, source both setup files again before launching. To check the installation without driving, use the [automated tests](#automated-unit-tests).
 
 ## Run from Windows
 
@@ -52,7 +91,7 @@ The lowest active cap wins. Cornering begins above 0.045 rad of steering and end
 
 ## Environment and direct ROS launch
 
-The Windows launcher expects the WSL distribution `Ubuntu-24.04` (or `Ubuntu-26.04`), WSLg with working OpenGL, ROS 2 Jazzy (`/opt/ros/jazzy`) or ROS 2 Lyrical (`/opt/ros/lyrical`), Gazebo Harmonic/Jetty, the ROS-Gazebo bridge and interfaces, Python 3, setuptools, and colcon. On Ubuntu with the ROS 2 package sources configured (replace `<distro>` with `jazzy` or `lyrical`), the main packages are `ros-<distro>-desktop`, `ros-<distro>-ros-gz`, `python3-colcon-common-extensions`, `python3-tk`, and `python3-numpy`. Dependencies are listed in `src/its_racer/package.xml`.
+**Launch Race.cmd** expects the WSL distribution `Ubuntu-24.04` with ROS 2 Jazzy, WSLg with working OpenGL, and the packages from the [quick start](#quick-start-from-a-clean-ubuntu-2404). For a direct launch, ROS 2 Lyrical (`/opt/ros/lyrical`) can be used instead of Jazzy. On Ubuntu with the ROS 2 package sources configured (replace `<distro>` with `jazzy` or `lyrical`), the main packages are `ros-<distro>-desktop`, `ros-<distro>-ros-gz`, `python3-colcon-common-extensions`, `python3-tk`, and `python3-numpy`. Dependencies are listed in `src/its_racer/package.xml`.
 
 From this workspace root in Ubuntu, build and source the package (use `/opt/ros/lyrical/setup.bash` on ROS 2 Lyrical).
 
@@ -108,12 +147,13 @@ Both start paused. Run one instance at a time because the bridge uses shared ROS
 
 ### Automated Unit Tests
 
-Run both logic/physics and RL simulator parity checks from the workspace root:
+After building and sourcing the package, run all checks from the workspace root:
 
 ```bash
-PYTHONPATH=src/its_racer python3 -B -m unittest discover -s tests -p "test_logic.py" -v
-PYTHONPATH=src/its_racer python3 -B -m unittest discover -s tests -p "test_rl.py" -v
+python3 -B -m unittest discover -s tests -v
 ```
+
+The RL simulator checks in `test_rl.py` also need `torch` and `gymnasium`. Without them they are skipped and the rest still runs.
 
 ## Reviewing an attempt
 

@@ -12,12 +12,13 @@ python3 -B -m unittest discover -s tests -v
 ros2 launch its_racer race.launch.py --show-args
 ```
 
-All **11 automated checks** passed on 12 December 2026 with an isolated local build. Printing the launch arguments checks that the launch description loads. Neither command drives a lap.
+The **11 logic and monitor checks** passed on 12 December 2026 with an isolated local build. The six checks in `test_rl.py` are skipped when `torch` or `gymnasium` is not installed. Printing the launch arguments checks that the launch description loads. Neither command drives a lap.
 
 | File | Checks |
 |---|---|
 | [test_logic.py](test_logic.py) | Eight checks for settings, deterministic box layouts and clearance, fixed physics step and sensors, forward gates, two corner thresholds, both pass directions, stops and speed caps. |
 | [test_monitor.py](test_monitor.py) | Three checks using synthetic ROS messages for ordered checkpoints, timeout and stale data, and contact filtering. |
+| [test_rl.py](test_rl.py) | Six checks for the RL driver, CPU and GPU simulator parity, reset, evaluation and reward settings. Needs `torch` and `gymnasium`. |
 
 For the eight logic checks alone, Python 3.10 or newer is enough. From the project root in Bash, run `PYTHONPATH=src/its_racer python3 -B -m unittest discover -s tests -p test_logic.py -v`.
 

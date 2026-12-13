@@ -7,7 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import torch
+
+try:
+    import gymnasium  # noqa: F401  (used by sim_env)
+    import torch
+except ImportError as error:
+    raise unittest.SkipTest(f"RL checks need torch and gymnasium: {error}")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "its_racer"))
