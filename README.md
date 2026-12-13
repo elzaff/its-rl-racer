@@ -1,5 +1,7 @@
 # ITS RL Racer
 
+Youtube Link : https://youtu.be/HSUbBuT_pAg
+
 Autonomous race car on the custom **Sirkuit ITS** (`1096 m`) in ROS 2 + Gazebo. Supports two pure-LiDAR controllers selectable at launch:
 - **Path A2 Semi-RL (`controller:=rl`)** — PPO-trained policy (`awik2.npz` bundled, **9/10** benchmark laps across `0–11` boxes in **~98.1 s**, `seed=42 / 5 boxes` in **97.85 s**).
 - **V1.5 Rule-Based (`controller:=v1.5`)** — Topic B reactive LiDAR baseline (`~241–263 s` per lap).
