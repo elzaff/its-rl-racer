@@ -150,6 +150,84 @@ class GPUEnvParityTests(unittest.TestCase):
                 else:
                     alive[i] = False
 
+    def test_branchless_reset_with_pool(self):
+        env = V15RaceEnvGPU(num_envs=16, device="cpu", pool_size=16, domain_rand=True, max_steps=15)
+        obs = env.reset()
+        self.assertEqual(obs.shape, (16, OBS_DIM))
+        self.assertTrue(torch.isfinite(obs).all())
+        saw_done = False
+        for _ in range(30):
+            act = torch.rand((16, 2)) * 2.0 - 1.0
+            obs, rew, cr, tr, term_obs = env.step(act)
+            self.assertTrue(torch.isfinite(obs).all())
+            self.assertTrue(torch.isfinite(rew).all())
+            self.assertTrue(torch.isfinite(term_obs).all())
+            self.assertLessEqual(float(obs.abs().max().item()), 1.0 + 1e-5)
+            if (cr | tr).any():
+                saw_done = True
+        self.assertTrue(saw_done)
+
+    def test_batched_eval_matches_cpu_eval(self):
+        from train import evaluate, evaluate_cpu
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zero.npz"
+            np.savez(path,
+                     max_speed=np.float32(16.0), safe_grip=np.float32(3.5), adaptive_aim=np.float32(1.0),
+                     w0=np.zeros((64, OBS_DIM), np.float32), b0=np.zeros(64, np.float32),
+                     w1=np.zeros((64, 64), np.float32), b1=np.zeros(64, np.float32),
+                     w2=np.zeros((2, 64), np.float32), b2=np.array([0.0, 0.0], np.float32))
+            rep_gpu = evaluate(path, device="cpu")
+            rep_cpu = evaluate_cpu(path)
+            self.assertEqual(rep_gpu["finished"], rep_cpu["finished"])
+            self.assertAlmostEqual(rep_gpu["mean_distance_m"], rep_cpu["mean_distance_m"], places=1)
+
+    def test_actor_critic_gaussian_math(self):
+        from torch.distributions import Normal
+        from train import ActorCritic, export_policy
+        agent = ActorCritic(hidden=256)
+        obs = torch.randn(16, OBS_DIM)
+        act = torch.randn(16, 2)
+        _, logp, ent, val = agent.get_action_and_value(obs, act)
+        dist = Normal(agent.actor(obs), agent.log_std.exp().expand(16, 2))
+        self.assertTrue(torch.allclose(logp, dist.log_prob(act).sum(-1), atol=1e-5))
+        self.assertAlmostEqual(float(ent.item()), float(dist.entropy().sum(-1).mean().item()), places=5)
+        self.assertEqual(val.shape, (16,))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p256.npz"
+            export_policy(agent, p, max_speed=16.0, safe_grip=3.5, adaptive_aim=True)
+            drv = RLDriver(p)
+            dec = drv.decide(make_scan())
+            self.assertIsInstance(dec, RLDecision)
+            self.assertEqual(drv.policy.layers[0][0].shape, (256, OBS_DIM))
+
+    def test_configurable_reward_and_min_boxes(self):
+        env_boxes = V15RaceEnvGPU(num_envs=4, device="cpu", pool_size=16, min_boxes=6, seed=7)
+        dummy_x = torch.tensor(DUMMY_SEG[0])
+        active_segs = (env_boxes.obs_pool[:, :, 0] != dummy_x).sum(dim=1)
+        self.assertTrue((active_segs >= 24).all())
+
+        env_a = V15RaceEnvGPU(num_envs=2, device="cpu", pool_size=0, lidar_noise=0.0,
+                              domain_rand=False, progress_weight=0.15, auto_reset=False)
+        env_b = V15RaceEnvGPU(num_envs=2, device="cpu", pool_size=0, lidar_noise=0.0,
+                              domain_rand=False, progress_weight=0.30, auto_reset=False)
+        for env in (env_a, env_b):
+            env.reset()
+            env.obs_seg.copy_(torch.tensor(DUMMY_SEG))
+            env.x.fill_(float(env.track_x[0]))
+            env.y.fill_(float(env.track_y[0]))
+            env.yaw.fill_(float(env.track_yaw[0]))
+            env.index.zero_()
+            env.steer.zero_()
+            env.speed.fill_(10.0)
+            env.last_action.zero_()
+
+        act = torch.tensor([[0.0, 1.0], [0.0, 1.0]], dtype=torch.float32)
+        _, rew_a, _, _, _ = env_a.step(act)
+        _, rew_b, _, _, _ = env_b.step(act)
+        expected_diff = (0.30 - 0.15) * env_a.last_progress
+        self.assertTrue(torch.allclose(rew_b - rew_a, expected_diff, atol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()
