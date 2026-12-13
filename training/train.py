@@ -71,6 +71,7 @@ class ActorCritic(nn.Module):
 
     def get_action_and_value(self, obs, action=None):
         mean = self.actor(obs)
+        self._last_mean = mean
         log_std = self.log_std
         std = log_std.exp()
         if action is None:
@@ -308,7 +309,7 @@ def compare_policies(paths=None):
 
 def train_round(env, agent, optimizer, next_obs, round_steps, n_steps,
                 gamma=0.99, gae_lambda=0.95, clip_coef=0.2, ent_coef=0.001,
-                vf_coef=0.5, update_epochs=4, max_grad_norm=0.5,
+                vf_coef=0.5, sat_coef=0.1, update_epochs=4, max_grad_norm=0.5,
                 base_lr=None, cur_timesteps=0, max_steps=0):
     device = env.device
     num_envs = env.num_envs
@@ -377,7 +378,8 @@ def train_round(env, agent, optimizer, next_obs, round_steps, n_steps,
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
                 v_loss = 0.5 * ((new_val - f_ret[mb]) ** 2).mean()
-                loss = pg_loss - ent_coef * entropy.mean() + vf_coef * v_loss
+                sat_loss = torch.relu(agent._last_mean.abs() - 0.90).pow(2).mean()
+                loss = pg_loss - ent_coef * entropy.mean() + vf_coef * v_loss + sat_coef * sat_loss
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -400,6 +402,7 @@ def main():
     parser.add_argument("--hidden", type=int, default=256, help="hidden layer width for actor/critic MLP")
     parser.add_argument("--lr", type=float, default=7e-4)
     parser.add_argument("--ent-coef", type=float, default=0.001, help="PPO entropy bonus for exploration")
+    parser.add_argument("--sat-coef", type=float, default=0.1, help="PPO actor saturation penalty for |mean| > 0.90")
     parser.add_argument("--gamma", type=float, default=0.99, help="discount factor / lookahead horizon")
     parser.add_argument("--max-speed", type=float, default=16.0, help="max commanded speed (m/s)")
     parser.add_argument("--grip", type=float, default=SAFE_GRIP_ACCEL, help="lateral grip limit (m/s^2)")
@@ -408,6 +411,7 @@ def main():
     parser.add_argument("--clearance-pen", type=float, default=0.08, help="penalty when closer than clearance-dist to wall/box")
     parser.add_argument("--clearance-dist", type=float, default=1.15, help="LiDAR distance (m) below which clearance penalty starts")
     parser.add_argument("--center-pen", type=float, default=0.0, help="penalty on (corridor_center/4)^2 to discourage wall-hugging")
+    parser.add_argument("--aim-pen", type=float, default=0.03, help="penalty on aim action squared (a0^2) to prevent bang-bang steering")
     parser.add_argument("--crash-pen", type=float, default=25.0, help="crash penalty")
     parser.add_argument("--min-boxes", type=int, default=0, help="minimum obstacle boxes per training layout (0-11)")
     parser.add_argument("--box-spread", type=float, default=1.2, help="max lateral offset (m) of randomized training boxes (0-2.8)")
@@ -449,7 +453,8 @@ def main():
                         min_boxes=args.min_boxes, progress_weight=args.progress_weight,
                         clearance_pen=args.clearance_pen, steer_smooth_pen=args.steer_smooth,
                         crash_pen=args.crash_pen, clearance_dist=args.clearance_dist,
-                        center_pen=args.center_pen, box_spread=args.box_spread)
+                        center_pen=args.center_pen, box_spread=args.box_spread,
+                        aim_pen=args.aim_pen)
 
     ckpt = None
     hidden = args.hidden
@@ -468,12 +473,14 @@ def main():
         "safe_grip": args.grip,
         "lr": args.lr,
         "ent_coef": args.ent_coef,
+        "sat_coef": args.sat_coef,
         "gamma": args.gamma,
         "progress_weight": args.progress_weight,
         "steer_smooth": args.steer_smooth,
         "clearance_pen": args.clearance_pen,
         "clearance_dist": args.clearance_dist,
         "center_pen": args.center_pen,
+        "aim_pen": args.aim_pen,
         "crash_pen": args.crash_pen,
         "min_boxes": args.min_boxes,
         "box_spread": args.box_spread,
@@ -481,9 +488,9 @@ def main():
     }
     cfg_str = (
         f"hidden={hidden} max_speed={args.max_speed} grip={args.grip} lr={args.lr:.1e} "
-        f"ent={args.ent_coef} gamma={args.gamma} prog={args.progress_weight} "
+        f"ent={args.ent_coef} sat={args.sat_coef} gamma={args.gamma} prog={args.progress_weight} "
         f"smooth={args.steer_smooth} clear={args.clearance_pen} cdist={args.clearance_dist} "
-        f"cpen={args.center_pen} crash={args.crash_pen} min_boxes={args.min_boxes} "
+        f"cpen={args.center_pen} aim={args.aim_pen} crash={args.crash_pen} min_boxes={args.min_boxes} "
         f"bspread={args.box_spread} noise={args.lidar_noise}"
     )
 
@@ -504,6 +511,7 @@ def main():
         env.refresh_obstacles()
         next_obs, steps_done = train_round(env, agent, optimizer, next_obs, args.round, args.n_steps,
                                            gamma=args.gamma, ent_coef=args.ent_coef,
+                                           sat_coef=args.sat_coef,
                                            update_epochs=args.epochs, base_lr=args.lr,
                                            cur_timesteps=timesteps, max_steps=args.max_steps)
         timesteps += steps_done

@@ -263,6 +263,34 @@ class GPUEnvParityTests(unittest.TestCase):
         self.assertLess(float(r_ctr.item()), float(r_base.item()))
         self.assertLess(float(r_clr.item()), float(r_base.item()))
 
+        # aim_pen=0.05 with action[0]=1.0 reduces reward by exactly 0.05
+        env_aim0 = V15RaceEnvGPU(num_envs=1, device="cpu", pool_size=0, lidar_noise=0.0,
+                                 domain_rand=False, aim_pen=0.0, auto_reset=False)
+        env_aim1 = V15RaceEnvGPU(num_envs=1, device="cpu", pool_size=0, lidar_noise=0.0,
+                                 domain_rand=False, aim_pen=0.05, auto_reset=False)
+        for env in (env_aim0, env_aim1):
+            env.reset()
+            env.obs_seg.copy_(torch.tensor(DUMMY_SEG))
+            env.x.fill_(float(env.track_x[0]))
+            env.y.fill_(float(env.track_y[0]))
+            env.yaw.fill_(float(env.track_yaw[0]))
+            env.index.zero_()
+            env.steer.zero_()
+            env.speed.fill_(5.0)
+            env.last_action.zero_()
+        act_aim = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+        _, r_aim0, _, _, _ = env_aim0.step(act_aim)
+        _, r_aim1, _, _, _ = env_aim1.step(act_aim)
+        self.assertAlmostEqual(float((r_aim0 - r_aim1).item()), 0.05, places=5)
+
+        from train import ActorCritic
+        ac = ActorCritic(hidden=64)
+        obs_t = torch.randn(8, OBS_DIM)
+        ac.get_action_and_value(obs_t, torch.zeros(8, 2))
+        self.assertTrue(torch.allclose(ac._last_mean, ac.actor(obs_t)))
+        sat_loss = torch.relu(ac._last_mean.abs() - 0.90).pow(2).mean()
+        sat_loss.backward()
+
 
 if __name__ == "__main__":
     unittest.main()

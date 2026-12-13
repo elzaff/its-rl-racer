@@ -92,7 +92,7 @@ def _step_core(action, x, y, yaw, steer, speed, index, last_action, steps,
                wall_table, crash_wall_table, beams, n_pts, spacing,
                max_speed, max_steps, lidar_noise, center_noise, adaptive_aim, domain_rand,
                progress_weight, clearance_pen, steer_smooth_pen, crash_pen,
-               clearance_dist, center_pen):
+               clearance_dist, center_pen, aim_pen):
     action = torch.clamp(action, -1.0, 1.0)
     prev_steer = steer
 
@@ -134,6 +134,7 @@ def _step_core(action, x, y, yaw, steer, speed, index, last_action, steps,
 
     clearance_cost = clearance_pen * torch.clamp(clearance_dist - min_lidar, min=0.0)
     center_cost = center_pen * (obs_center / 4.0) ** 2
+    aim_cost = aim_pen * (action[:, 0] ** 2)
     smooth_pen = (
         steer_smooth_pen * (steer - prev_steer).abs()
         + 0.02 * (action[:, 0] - last_action[:, 0]).abs()
@@ -141,7 +142,7 @@ def _step_core(action, x, y, yaw, steer, speed, index, last_action, steps,
     )
     reward = (
         progress_weight * progress - 0.025
-        - clearance_cost - center_cost - smooth_pen
+        - clearance_cost - center_cost - aim_cost - smooth_pen
         - crash_pen * crashed.float()
     )
 
@@ -173,7 +174,8 @@ def _apply_reset_core(done, x, y, yaw, steer, speed, index, last_action, steps,
     S = spawn_x.shape[1]
     p_idx = torch.randint(0, P, (B,), device=x.device)
     s_idx = torch.randint(0, S, (B,), device=x.device)
-    new_speed = torch.rand_like(speed) * 8.0
+    u_spd = torch.rand_like(speed)
+    new_speed = torch.where(u_spd < 0.15, torch.zeros_like(speed), u_spd * 8.0) if domain_rand else (u_spd * 8.0)
     zeros1 = torch.zeros_like(steer)
     zeros2 = torch.zeros_like(last_action)
 
@@ -236,7 +238,7 @@ class V15RaceEnvGPU:
                  adaptive_aim=True, auto_reset=True, use_compile=True,
                  min_boxes=0, progress_weight=0.15, clearance_pen=0.08,
                  steer_smooth_pen=2.0, crash_pen=25.0,
-                 clearance_dist=1.15, center_pen=0.0, box_spread=1.2):
+                 clearance_dist=1.15, center_pen=0.0, box_spread=1.2, aim_pen=0.0):
         self.num_envs = int(num_envs)
         self.max_steps = int(max_steps)
         self.lidar_noise = float(lidar_noise)
@@ -254,6 +256,7 @@ class V15RaceEnvGPU:
         self.clearance_dist = float(clearance_dist)
         self.center_pen = float(center_pen)
         self.box_spread = max(0.0, min(float(box_spread), 2.8))
+        self.aim_pen = float(aim_pen)
         self.device = torch.device(device)
         self.rng = np.random.default_rng(seed)
         self.torch_gen = torch.Generator(device=self.device)
@@ -484,7 +487,8 @@ class V15RaceEnvGPU:
             self.yaw = self.spawn_yaw[p_idx, s_idx].clone()
             self.index = self.spawn_idx[p_idx, s_idx].clone()
             self.steer.zero_()
-            self.speed = self._rand((B,)) * 8.0
+            u_spd = self._rand((B,))
+            self.speed = torch.where(u_spd < 0.15, torch.zeros_like(u_spd), u_spd * 8.0) if self.domain_rand else (u_spd * 8.0)
             self.last_action.zero_()
             self.steps.zero_()
             if self.domain_rand:
@@ -551,7 +555,8 @@ class V15RaceEnvGPU:
             self.index[env_ids] = idxs
 
         self.steer[env_ids] = 0.0
-        self.speed[env_ids] = self._rand((m,)) * 8.0
+        u_spd = self._rand((m,))
+        self.speed[env_ids] = torch.where(u_spd < 0.15, torch.zeros_like(u_spd), u_spd * 8.0) if self.domain_rand else (u_spd * 8.0)
         self.last_action[env_ids] = 0.0
         self.steps[env_ids] = 0
         if self.domain_rand:
@@ -570,7 +575,7 @@ class V15RaceEnvGPU:
             self.beams, self.n_pts, self.spacing, self.max_speed, self.max_steps,
             self.lidar_noise, self.center_noise, self.adaptive_aim, self.domain_rand,
             self.progress_weight, self.clearance_pen, self.steer_smooth_pen, self.crash_pen,
-            self.clearance_dist, self.center_pen,
+            self.clearance_dist, self.center_pen, self.aim_pen,
         )
         self.last_progress = progress
 
