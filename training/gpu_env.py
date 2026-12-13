@@ -91,7 +91,8 @@ def _step_core(action, x, y, yaw, steer, speed, index, last_action, steps,
                env_grip, env_accel, obs_seg, track_x, track_y, window_offsets,
                wall_table, crash_wall_table, beams, n_pts, spacing,
                max_speed, max_steps, lidar_noise, center_noise, adaptive_aim, domain_rand,
-               progress_weight, clearance_pen, steer_smooth_pen, crash_pen):
+               progress_weight, clearance_pen, steer_smooth_pen, crash_pen,
+               clearance_dist, center_pen):
     action = torch.clamp(action, -1.0, 1.0)
     prev_steer = steer
 
@@ -126,23 +127,28 @@ def _step_core(action, x, y, yaw, steer, speed, index, last_action, steps,
     crashed = _crashed_kernel(crash_wall_table[new_index], obs_seg, x, y, yaw, CAR_CIRCLES, CAR_RADIUS)
     clean_ranges = _lidar_kernel(wall_table[new_index], obs_seg, x, y, yaw, beams, LIDAR_MAX_RANGE)
     min_lidar = clean_ranges.amin(dim=1)
-    clearance_cost = clearance_pen * torch.clamp(1.15 - min_lidar, min=0.0)
-    smooth_pen = (
-        steer_smooth_pen * (steer - prev_steer).abs()
-        + 0.02 * (action[:, 0] - last_action[:, 0]).abs()
-        + 0.005 * (action[:, 1] - last_action[:, 1]).abs()
-    )
-    reward = progress_weight * progress - 0.025 - clearance_cost - smooth_pen - crash_pen * crashed.float()
-
-    steps = steps + 1
-    truncated = steps >= max_steps
-
-    # Format terminal observation
     ax_n = x + AIM * torch.cos(yaw)
     ay_n = y + AIM * torch.sin(yaw)
     ci_n = _nearest_window(track_x, track_y, window_offsets, n_pts, ax_n, ay_n, new_index)
     obs_center = -(track_x[ci_n] - x) * torch.sin(yaw) + (track_y[ci_n] - y) * torch.cos(yaw)
 
+    clearance_cost = clearance_pen * torch.clamp(clearance_dist - min_lidar, min=0.0)
+    center_cost = center_pen * (obs_center / 4.0) ** 2
+    smooth_pen = (
+        steer_smooth_pen * (steer - prev_steer).abs()
+        + 0.02 * (action[:, 0] - last_action[:, 0]).abs()
+        + 0.005 * (action[:, 1] - last_action[:, 1]).abs()
+    )
+    reward = (
+        progress_weight * progress - 0.025
+        - clearance_cost - center_cost - smooth_pen
+        - crash_pen * crashed.float()
+    )
+
+    steps = steps + 1
+    truncated = steps >= max_steps
+
+    # Format terminal observation
     ranges_n = clean_ranges + torch.randn_like(clean_ranges) * lidar_noise if lidar_noise > 0.0 else clean_ranges
     ranges_n = torch.clamp(ranges_n, 0.0, LIDAR_MAX_RANGE) / LIDAR_MAX_RANGE
     if domain_rand and center_noise > 0.0:
@@ -229,7 +235,8 @@ class V15RaceEnvGPU:
                  max_speed=16.0, safe_grip=SAFE_GRIP_ACCEL, domain_rand=False, center_noise=0.20,
                  adaptive_aim=True, auto_reset=True, use_compile=True,
                  min_boxes=0, progress_weight=0.15, clearance_pen=0.08,
-                 steer_smooth_pen=2.0, crash_pen=25.0):
+                 steer_smooth_pen=2.0, crash_pen=25.0,
+                 clearance_dist=1.15, center_pen=0.0, box_spread=1.2):
         self.num_envs = int(num_envs)
         self.max_steps = int(max_steps)
         self.lidar_noise = float(lidar_noise)
@@ -244,6 +251,9 @@ class V15RaceEnvGPU:
         self.clearance_pen = float(clearance_pen)
         self.steer_smooth_pen = float(steer_smooth_pen)
         self.crash_pen = float(crash_pen)
+        self.clearance_dist = float(clearance_dist)
+        self.center_pen = float(center_pen)
+        self.box_spread = max(0.0, min(float(box_spread), 2.8))
         self.device = torch.device(device)
         self.rng = np.random.default_rng(seed)
         self.torch_gen = torch.Generator(device=self.device)
@@ -318,7 +328,7 @@ class V15RaceEnvGPU:
         for s in placed:
             idx = int(round((s % self.track_length) / self.spacing)) % self.n_pts
             row = self.raw_track[idx]
-            offset = float(self.rng.uniform(-1.2, 1.2))
+            offset = float(self.rng.uniform(-self.box_spread, self.box_spread))
             yaw = float(row["yaw_rad"])
             boxes.append(dict(
                 x=float(row["x_m"]) - offset * math.sin(yaw),
@@ -560,6 +570,7 @@ class V15RaceEnvGPU:
             self.beams, self.n_pts, self.spacing, self.max_speed, self.max_steps,
             self.lidar_noise, self.center_noise, self.adaptive_aim, self.domain_rand,
             self.progress_weight, self.clearance_pen, self.steer_smooth_pen, self.crash_pen,
+            self.clearance_dist, self.center_pen,
         )
         self.last_progress = progress
 

@@ -405,9 +405,12 @@ def main():
     parser.add_argument("--grip", type=float, default=SAFE_GRIP_ACCEL, help="lateral grip limit (m/s^2)")
     parser.add_argument("--progress-weight", type=float, default=0.15, help="reward per meter of forward progress")
     parser.add_argument("--steer-smooth", type=float, default=2.0, help="penalty on steering delta |dsteer|")
-    parser.add_argument("--clearance-pen", type=float, default=0.08, help="penalty when closer than 1.15 m to wall/box")
+    parser.add_argument("--clearance-pen", type=float, default=0.08, help="penalty when closer than clearance-dist to wall/box")
+    parser.add_argument("--clearance-dist", type=float, default=1.15, help="LiDAR distance (m) below which clearance penalty starts")
+    parser.add_argument("--center-pen", type=float, default=0.0, help="penalty on (corridor_center/4)^2 to discourage wall-hugging")
     parser.add_argument("--crash-pen", type=float, default=25.0, help="crash penalty")
     parser.add_argument("--min-boxes", type=int, default=0, help="minimum obstacle boxes per training layout (0-11)")
+    parser.add_argument("--box-spread", type=float, default=1.2, help="max lateral offset (m) of randomized training boxes (0-2.8)")
     parser.add_argument("--lidar-noise", type=float, default=0.05, help="LiDAR noise std (m) during training")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--seed", type=int, default=0)
@@ -445,7 +448,8 @@ def main():
                         use_compile=not args.no_compile,
                         min_boxes=args.min_boxes, progress_weight=args.progress_weight,
                         clearance_pen=args.clearance_pen, steer_smooth_pen=args.steer_smooth,
-                        crash_pen=args.crash_pen)
+                        crash_pen=args.crash_pen, clearance_dist=args.clearance_dist,
+                        center_pen=args.center_pen, box_spread=args.box_spread)
 
     ckpt = None
     hidden = args.hidden
@@ -468,15 +472,19 @@ def main():
         "progress_weight": args.progress_weight,
         "steer_smooth": args.steer_smooth,
         "clearance_pen": args.clearance_pen,
+        "clearance_dist": args.clearance_dist,
+        "center_pen": args.center_pen,
         "crash_pen": args.crash_pen,
         "min_boxes": args.min_boxes,
+        "box_spread": args.box_spread,
         "lidar_noise": args.lidar_noise,
     }
     cfg_str = (
         f"hidden={hidden} max_speed={args.max_speed} grip={args.grip} lr={args.lr:.1e} "
         f"ent={args.ent_coef} gamma={args.gamma} prog={args.progress_weight} "
-        f"smooth={args.steer_smooth} clear={args.clearance_pen} crash={args.crash_pen} "
-        f"min_boxes={args.min_boxes} noise={args.lidar_noise}"
+        f"smooth={args.steer_smooth} clear={args.clearance_pen} cdist={args.clearance_dist} "
+        f"cpen={args.center_pen} crash={args.crash_pen} min_boxes={args.min_boxes} "
+        f"bspread={args.box_spread} noise={args.lidar_noise}"
     )
 
     if ckpt is not None:

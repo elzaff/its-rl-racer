@@ -228,6 +228,36 @@ class GPUEnvParityTests(unittest.TestCase):
         expected_diff = (0.30 - 0.15) * env_a.last_progress
         self.assertTrue(torch.allclose(rew_b - rew_a, expected_diff, atol=1e-5))
 
+        env_spread = V15RaceEnvGPU(num_envs=2, device="cpu", pool_size=8, min_boxes=6, box_spread=2.2, seed=9)
+        self.assertEqual(env_spread.obs_pool.shape[0], 8)
+
+        # Lateral offset by 3.2 m: center_pen > 0 gives strictly lower reward; clearance_dist=3.0 triggers wall penalty
+        env_base = V15RaceEnvGPU(num_envs=1, device="cpu", pool_size=0, lidar_noise=0.0,
+                                 domain_rand=False, center_pen=0.0, clearance_dist=1.15, auto_reset=False)
+        env_ctr = V15RaceEnvGPU(num_envs=1, device="cpu", pool_size=0, lidar_noise=0.0,
+                                domain_rand=False, center_pen=0.2, clearance_dist=1.15, auto_reset=False)
+        env_clr = V15RaceEnvGPU(num_envs=1, device="cpu", pool_size=0, lidar_noise=0.0,
+                                domain_rand=False, center_pen=0.0, clearance_dist=3.0, auto_reset=False)
+        yaw0 = float(env_base.track_yaw[0])
+        ox = float(env_base.track_x[0]) - 3.2 * math.sin(yaw0)
+        oy = float(env_base.track_y[0]) + 3.2 * math.cos(yaw0)
+        for env in (env_base, env_ctr, env_clr):
+            env.reset()
+            env.obs_seg.copy_(torch.tensor(DUMMY_SEG))
+            env.x.fill_(ox)
+            env.y.fill_(oy)
+            env.yaw.fill_(yaw0)
+            env.index.zero_()
+            env.steer.zero_()
+            env.speed.fill_(5.0)
+            env.last_action.zero_()
+        act1 = torch.tensor([[0.0, 0.0]], dtype=torch.float32)
+        _, r_base, _, _, _ = env_base.step(act1)
+        _, r_ctr, _, _, _ = env_ctr.step(act1)
+        _, r_clr, _, _, _ = env_clr.step(act1)
+        self.assertLess(float(r_ctr.item()), float(r_base.item()))
+        self.assertLess(float(r_clr.item()), float(r_base.item()))
+
 
 if __name__ == "__main__":
     unittest.main()
